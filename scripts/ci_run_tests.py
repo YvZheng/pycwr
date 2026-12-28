@@ -12,6 +12,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--core", action="store_true", help="Run tests requiring only core dependencies")
     args = parser.parse_args()
     root = args.repo_root.resolve()
     _sanitize_sys_path(root)
@@ -21,10 +22,20 @@ def main():
     module_path = Path(pycwr.__file__).resolve()
     if module_path.is_relative_to(root):
         raise RuntimeError(f"Tests must exercise the installed wheel: {module_path}")
-    suite = unittest.defaultTestLoader.discover(str(root / "test"), pattern="test_*.py")
+    tests = root / "test"
+    if args.core:
+        sys.path.insert(0, str(tests))
+        suite = unittest.defaultTestLoader.loadTestsFromNames([
+            "test_public_io_contracts", "test_public_science_contracts", "test_public_interop_contracts",
+            "test_regression_grid", "test_regression_geometry", "test_regression_science",
+            "test_regression_security.ReaderSecurityTests",
+        ])
+    else:
+        suite = unittest.defaultTestLoader.discover(str(tests), pattern="test_*.py")
     count = suite.countTestCases()
-    if count < 293:
-        raise RuntimeError(f"Incomplete discovery: expected at least 293 tests, found {count}")
+    minimum = 60 if args.core else 293
+    if count < minimum:
+        raise RuntimeError(f"Incomplete discovery: expected at least {minimum} tests, found {count}")
     print(f"Discovered {count} tests against {module_path}", flush=True)
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     return 0 if result.wasSuccessful() else 1

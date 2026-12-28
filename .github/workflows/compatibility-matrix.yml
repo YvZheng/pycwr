@@ -7,26 +7,42 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-install-test:
+    name: ${{ matrix.os }} / CPython ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      MPLBACKEND: Agg
+      PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
+      PYART_QUIET: "1"
+      CORE_ONLY: ${{ matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' }}
     defaults:
       run:
         shell: bash
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-2025, windows-11-arm]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        exclude:
+          - {os: windows-11-arm, python-version: "3.9"}
+          - {os: windows-11-arm, python-version: "3.10"}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+          architecture: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-15') && 'arm64' || 'x64' }}
           cache: pip
           cache-dependency-path: |
             requirements-core.txt
@@ -37,8 +53,26 @@ jobs:
       - name: Upgrade packaging tools
         run: python -m pip install --upgrade pip setuptools wheel build
 
-      - name: Install full test dependencies
-        run: python -m pip install -r requirements-full.txt PyYAML
+      - name: Check interpreter architecture
+        env:
+          EXPECTED_ARCH: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-15') && 'arm64' || 'x64' }}
+        run: |
+          python - <<'PY'
+          import os, platform, sysconfig
+          machine = platform.machine().lower()
+          print(platform.platform(), sysconfig.get_platform(), machine)
+          expected = {"arm64": {"arm64", "aarch64"}, "x64": {"amd64", "x86_64"}}
+          if machine not in expected[os.environ["EXPECTED_ARCH"]]:
+              raise SystemExit("Unexpected interpreter architecture")
+          PY
+
+      - name: Install test dependencies
+        run: |
+          if [[ "$CORE_ONLY" == true ]]; then
+            python -m pip install -r requirements-core.txt
+          else
+            python -m pip install -r requirements-full.txt PyYAML
+          fi
 
       - name: Build source and wheel distributions
         run: python -m build
@@ -52,6 +86,14 @@ jobs:
             --repo-root "${{ github.workspace }}" --require-compiled
         working-directory: ${{ runner.temp }}
 
+      - name: Test installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pip check
+          args=()
+          if [[ "$CORE_ONLY" == true ]]; then args+=(--core); fi
+          python "${{ github.workspace }}/scripts/ci_run_tests.py" --repo-root "${{ github.workspace }}" "${args[@]}"
+
       - name: Reinstall from source distribution
         run: |
           python -m pip uninstall -y pycwr
@@ -62,8 +104,3 @@ jobs:
           python "${{ github.workspace }}/scripts/ci_import_smoke.py" \
             --repo-root "${{ github.workspace }}" --require-compiled
         working-directory: ${{ runner.temp }}
-
-      - name: Run automated tests
-        env:
-          PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
-        run: python -m unittest discover -s test -p 'test_*.py'

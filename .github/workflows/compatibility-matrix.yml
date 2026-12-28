@@ -7,7 +7,7 @@ on:
         required: true
         type: choice
         default: xcode-27
-        options: [xcode-27, macos-15, macos-26]
+        options: [xcode-27, macos-15, macos-26, audit-packages]
 
 permissions:
   actions: read
@@ -15,6 +15,7 @@ permissions:
 
 jobs:
   apple-silicon:
+    if: inputs.image != 'audit-packages'
     name: Native Apple silicon / ${{ inputs.image }} / CPython 3.9 to 3.14
     runs-on: ${{ inputs.image }}
     timeout-minutes: 90
@@ -112,4 +113,43 @@ jobs:
         with:
           name: native-verification-${{ inputs.image }}
           path: wheelhouse/
+          if-no-files-found: error
+
+  audit-packages:
+    name: Check the 28 existing native wheels and release source archive
+    if: inputs.image == 'audit-packages'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: candidate
+          ref: 52e917a98b8a677fa4f203fbc24cf73c225ad976
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Retrieve the five native targets and sdist from the pinned dry run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api repos/YvZheng/pycwr/actions/runs/52212226641 --jq .head_sha)" = "$(git -C candidate rev-parse HEAD)"
+          for item in sdist wheels-ubuntu-24.04 wheels-ubuntu-24.04-arm wheels-windows-2025 wheels-windows-11-arm wheels-macos-26-intel; do
+            gh run download 52212226641 -n "release-$item" -D dist
+          done
+      - name: Check PyPI metadata, binary headers, RECORD and candidate sources
+        run: |
+          python -m pip install packaging twine
+          python -m twine check --strict dist/*
+          python audit_packages.py candidate dist
+          cd dist
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: existing-native-checksums
+          path: dist/SHA256SUMS
           if-no-files-found: error

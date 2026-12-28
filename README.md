@@ -5,7 +5,7 @@ It covers radar base-data reading, geometry, plotting, quality control,
 hydrometeor classification, single-radar wind retrieval, multi-radar
 compositing, and export.
 
-- Current release: `1.0.9`
+- Development version `1.0.10` · [Release notes](docs/releases/1.0.10.md)
 - [中文说明](README_CN.md)
 - [API reference](docs/api_reference.md)
 - [Radar network quickstart](docs/radar_network_quickstart_en.md)
@@ -69,7 +69,7 @@ python -m pip install ".[full]"
 
 Notes:
 
-- `pycwr 1.0.9` requires Python `>=3.9`
+- `pycwr 1.0.10` requires Python `>=3.9`
 - `python -m pip install pycwr` is the recommended path for normal users
 - base install is enough for readers, `PRD`, geometry, interpolation, and
   NetCDF-style export
@@ -78,7 +78,12 @@ Notes:
 - upstream `arm_pyart` and `xradar` currently require Python `>=3.10`, so on
   Python `3.9` the full install still covers plotting, QC, and the web
   viewer, but not those two optional interop stacks
-- `pandas` is pinned to `<3` in `1.0.9` for release stability
+- The 1.0.10 build matrix targets CPython 3.9–3.14 on Linux x86-64 and ARM64,
+  macOS Intel and Apple silicon, and Windows x64. Native Windows ARM64
+  targets CPython 3.11–3.14 and uses pandas 3. Other targets use pandas 2 or earlier.
+- For Linux ARM64 and Windows ARM64, start with the core package. Install
+  xradar separately for DataTree workflows. Upstream Py-ART lacks wheels on
+  both targets, and Cartopy lacks Windows ARM64 wheels.
 - source install is still useful when you are developing locally or rebuilding
   the Cython extension
 

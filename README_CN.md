@@ -3,7 +3,7 @@
 `pycwr` 是一个面向中国天气雷达业务流程的 Python 工具库，覆盖雷达基数据读取、
 几何计算、绘图、质量控制、水凝物分类、单雷达风场反演、多雷达组网插值和导出。
 
-- 当前版本：`1.0.9`
+- 开发版本 `1.0.10` · [版本说明](docs/releases/1.0.10.md)
 - [English](README.md)
 - [接口参考](docs/api_reference_cn.md)
 - [雷达组网快速上手](docs/radar_network_quickstart.md)
@@ -60,14 +60,15 @@ python -m pip install ".[full]"
 
 说明：
 
-- `pycwr 1.0.9` 要求 Python `>=3.9`
+- `pycwr 1.0.10` 要求 Python `>=3.9`
 - 对普通用户来说，优先推荐直接使用 `python -m pip install pycwr`
 - 基础安装足够支持 reader、`PRD`、几何、插值和 NetCDF 风格导出
 - 全功能安装建议用于绘图、地图绘图、QC、Py-ART/xradar 互操作和 web viewer
 - 上游 `arm_pyart` 和 `xradar` 当前要求 Python `>=3.10`，因此在 Python
   `3.9` 上，全功能安装仍可覆盖绘图、QC 和 web viewer，但不包含这两类
   可选互操作依赖
-- `1.0.9` 中 `pandas` 已限制为 `<3`，优先保证发布稳定性
+- 1.0.10 计划为 Linux x86-64 和 ARM64、macOS Intel 和 Apple 芯片、Windows x64 提供 CPython 3.9–3.14 的编译包。Windows ARM64 支持范围为 CPython 3.11–3.14，使用 pandas 3。其他平台仍要求 `pandas<3`。
+- Linux ARM64 和 Windows ARM64 建议先安装核心包，按需单独安装 xradar。Py-ART 暂未提供这两个目标的官方 wheel，Cartopy 也缺少 Windows ARM64 wheel。
 - 如果你在本地开发、调试或需要重编译 Cython 扩展，再使用源码安装方式
 
 修改 `pycwr/core/RadarGridC.pyx` 后重编译：

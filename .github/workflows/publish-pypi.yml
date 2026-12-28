@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26, windows-2025, windows-11-arm]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -77,7 +77,7 @@ jobs:
       - name: Build and test compiled wheels
         uses: pypa/cibuildwheel@v4.2.1
         env:
-          CIBW_ARCHS_MACOS: auto
+          CIBW_ARCHS: native
           MPLBACKEND: Agg
           PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
       - uses: actions/upload-artifact@v5
@@ -90,6 +90,9 @@ jobs:
     needs: [build-sdist, build-wheels]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -100,40 +103,10 @@ jobs:
           path: dist/
       - run: python -m pip install twine packaging
       - run: python -m twine check dist/*
-      - name: Verify all 16 compiled wheels and produce checksums
+      - name: Verify all compiled wheels and produce checksums
         env:
           RELEASE_VERSION: ${{ needs.build-sdist.outputs.version }}
-        run: |
-          python - <<'PY'
-          import hashlib, os, pathlib, zipfile
-          from packaging.utils import parse_wheel_filename
-          paths = sorted(pathlib.Path("dist").glob("*"))
-          wheels = [p for p in paths if p.suffix == ".whl"]
-          assert len(wheels) == 16, [p.name for p in wheels]
-          coverage = set()
-          for path in wheels:
-              name, version, _, tags = parse_wheel_filename(path.name)
-              assert name == "pycwr" and str(version) == os.environ["RELEASE_VERSION"]
-              with zipfile.ZipFile(path) as archive:
-                  assert any(n.startswith("pycwr/core/RadarGridC") and n.endswith((".so", ".pyd")) for n in archive.namelist()), path
-              for tag in tags:
-                  platform = tag.platform
-                  assert tag.abi == tag.interpreter, tag
-                  if platform.startswith("manylinux") and platform.endswith("_x86_64"):
-                      family = "linux"
-                  elif platform == "win_amd64":
-                      family = "windows"
-                  elif platform.startswith("macosx_") and platform.endswith("_arm64"):
-                      family = "macos-arm64"
-                  elif platform.startswith("macosx_") and platform.endswith("_x86_64"):
-                      family = "macos-x86_64"
-                  else:
-                      raise AssertionError(f"Unexpected wheel platform: {tag}")
-                  coverage.add((tag.interpreter, family))
-          expected = {(py, platform) for py in ("cp39", "cp310", "cp311", "cp312") for platform in ("linux", "windows", "macos-arm64", "macos-x86_64")}
-          assert coverage == expected, (coverage, expected)
-          pathlib.Path("dist/SHA256SUMS").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in paths))
-          PY
+        run: python scripts/verify_release.py dist "$RELEASE_VERSION"
       - uses: actions/upload-artifact@v5
         with:
           name: verified-distributions

@@ -3,7 +3,7 @@
 `pycwr` 是一个面向中国天气雷达业务流程的 Python 工具库，覆盖雷达基数据读取、
 几何计算、绘图、质量控制、水凝物分类、单雷达风场反演、多雷达组网插值和导出。
 
-- 开发版本 `1.0.10` · [版本说明](docs/releases/1.0.10.md)
+- 当前版本 [`1.0.10`](https://pypi.org/project/pycwr/1.0.10/) · [版本说明](docs/releases/1.0.10.md)
 - [English](README.md)
 - [接口参考](docs/api_reference_cn.md)
 - [雷达组网快速上手](docs/radar_network_quickstart.md)
@@ -11,10 +11,11 @@
 - [测试索引](test/README.md)
 - [绘图快速上手](docs/draw_quickstart.md)
 
-## 为什么是 1.0.9
+## 1.0.10 更新内容
 
-`1.0.9` 延续了第一条稳定发布线，目标仍然是“可发布、可集成、可维护”。
-此次修复经纬度剖面、原生距离产品绘图、掩码数据处理和基数据导出中的边界问题，并增加 CPython 3.9–3.12 的 Linux x86_64、Windows x64、macOS Intel/Apple 芯片编译 wheel。具体修复与验证见 [1.0.9 发布说明](docs/releases/1.0.9.md)。
+新增 Linux ARM64 和 Windows ARM64 编译包，扩展到 CPython 3.14，并修复分离扫描跨正北匹配和 CF/Radial 导出问题。详见[发布说明](docs/releases/1.0.10.md)和[中文验收报告](docs/releases/1.0.10-review-cn.md)。
+
+**从 1.0.9 升级时请注意**，SAB 的 `PRD.scan_info.unambiguous_range` 已改正为米。如果业务代码将该字段手动乘以 1000，请移除这一步。SAB 底层原始距离接口仍使用千米。
 
 重点变化：
 
@@ -67,7 +68,7 @@ python -m pip install ".[full]"
 - 上游 `arm_pyart` 和 `xradar` 当前要求 Python `>=3.10`，因此在 Python
   `3.9` 上，全功能安装仍可覆盖绘图、QC 和 web viewer，但不包含这两类
   可选互操作依赖
-- 1.0.10 计划为 Linux x86-64 和 ARM64、macOS Intel 和 Apple 芯片、Windows x64 提供 CPython 3.9–3.14 的编译包。Windows ARM64 支持范围为 CPython 3.11–3.14，使用 pandas 3。其他平台仍要求 `pandas<3`。
+- 1.0.10 为 Linux x86-64 和 ARM64、macOS Intel 和 Apple 芯片、Windows x64 提供 CPython 3.9–3.14 的编译包。Windows ARM64 支持范围为 CPython 3.11–3.14，使用 pandas 3。其他平台仍要求 `pandas<3`。
 - Linux ARM64 和 Windows ARM64 建议先安装核心包，按需单独安装 xradar。Py-ART 暂未提供这两个目标的官方 wheel，Cartopy 也缺少 Windows ARM64 wheel。
 - 如果你在本地开发、调试或需要重编译 Cython 扩展，再使用源码安装方式
 
@@ -619,7 +620,7 @@ viewer 设计上只允许本机访问，并要求 token 才能调用 API。
 
 ## 给发布用户的说明
 
-`1.0.9` 最需要明确的行为规则有这几条：
+以下行为适用于 `1.0.10`。
 
 - 所有 reader 统一返回稳定的 `PRD` 对象
 - 低层反射率可以显式选择 aligned 或 native 距离库

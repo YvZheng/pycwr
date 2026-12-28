@@ -5,7 +5,7 @@ It covers radar base-data reading, geometry, plotting, quality control,
 hydrometeor classification, single-radar wind retrieval, multi-radar
 compositing, and export.
 
-- Development version `1.0.10` · [Release notes](docs/releases/1.0.10.md)
+- Version [`1.0.10`](https://pypi.org/project/pycwr/1.0.10/) · [Release notes](docs/releases/1.0.10.md)
 - [中文说明](README_CN.md)
 - [API reference](docs/api_reference.md)
 - [Radar network quickstart](docs/radar_network_quickstart_en.md)
@@ -13,14 +13,16 @@ compositing, and export.
 - [Test guide](test/README.md)
 - [Draw quickstart](docs/draw_quickstart.md)
 
-## Why 1.0.9 matters
+## What's new in 1.0.10
 
-`1.0.9` continues the first stable release line intended to be usable for production-style
-usage and GitHub distribution.
-This patch fixes geographic sections, native-range product plotting, masked-data
-handling, and radar export edge cases. It also adds compiled wheels for CPython
-3.9–3.12 on Linux x86_64, Windows x64, and macOS Intel/Apple silicon.
-See the [1.0.9 release notes](docs/releases/1.0.9.md) for fixes and validation.
+This release adds compiled wheels for Linux ARM64 and Windows ARM64, expands
+CPython coverage through 3.14, and fixes split-sweep alignment and CF/Radial
+exports. The [release notes](docs/releases/1.0.10.md) list all 34 platform
+and Python combinations.
+
+**Upgrading from 1.0.9** — SAB `PRD.scan_info.unambiguous_range` now reports
+metres. Remove any manual multiplication by 1000 on that field. The raw SAB
+distance getters still return kilometres.
 
 Highlights:
 
@@ -576,7 +578,7 @@ The viewer is local-only by design and requires a token for API access.
 
 ## Release notes for users
 
-For `1.0.9`, the most important user-visible behavior rules are:
+The following behaviors apply to `1.0.10`.
 
 - radar reading returns one stable `PRD` object across supported formats
 - low-level reflectivity can now be queried explicitly in aligned or native mode

@@ -45,7 +45,7 @@ def _prepare_mask(data, mask=None):
     valid = np.isfinite(data)
     if mask is None:
         return valid
-    return valid & np.asarray(mask, dtype=bool)
+    return valid & np.ma.asarray(mask, dtype=bool).filled(False)
 
 
 def correct_attenuation_HB(Ref, a=1.67e-4, b=0.7, gate_length=0.075, thrs=59):
@@ -158,6 +158,7 @@ def pia_from_kdp(kdp, dr, gamma=0.08, mask=None, clip_negative=True):
     kdp = _as_float_array(kdp)
     gate_length = _resolve_gate_length_km(kdp, dr)
     valid = _prepare_mask(kdp, mask=mask)
+    kdp = np.broadcast_to(kdp, valid.shape)
     flat_kdp = kdp.reshape(-1, kdp.shape[-1])
     flat_valid = valid.reshape(-1, valid.shape[-1])
     flat_pia = np.full_like(flat_kdp, np.nan)
@@ -198,11 +199,12 @@ def correct_attenuation_kdp(ref, kdp, dr, zdr=None, gamma=0.08, beta=0.02, mask=
     """
     reflectivity = _as_float_array(ref)
     kdp = _as_float_array(kdp)
+    reflectivity, kdp = np.broadcast_arrays(reflectivity, kdp)
     valid_ref = np.isfinite(reflectivity)
     valid_kdp = np.isfinite(kdp)
     correction_mask = valid_ref & valid_kdp
     if mask is not None:
-        correction_mask &= np.asarray(mask, dtype=bool)
+        correction_mask &= np.ma.asarray(mask, dtype=bool).filled(False)
 
     pia = pia_from_kdp(kdp, dr=dr, gamma=gamma, mask=correction_mask, clip_negative=True)
     z_corr = np.where(correction_mask, reflectivity + pia, reflectivity)

@@ -51,19 +51,23 @@ class RadarFileCache(object):
     def __init__(self, max_items=6):
         self.max_items = max_items
         self._items = OrderedDict()
+        self._lock = threading.Lock()
 
     def get(self, file_path):
         file_path = os.path.abspath(file_path)
-        mtime = os.path.getmtime(file_path)
-        cached = self._items.get(file_path)
-        if cached is not None and cached["mtime"] == mtime:
-            self._items.move_to_end(file_path)
-            return cached["radar"]
+        stat = os.stat(file_path)
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with self._lock:
+            cached = self._items.get(file_path)
+            if cached is not None and cached["stamp"] == stamp:
+                self._items.move_to_end(file_path)
+                return cached["radar"]
         radar = read_auto(file_path)
-        self._items[file_path] = {"mtime": mtime, "radar": radar}
-        self._items.move_to_end(file_path)
-        while len(self._items) > self.max_items:
-            self._items.popitem(last=False)
+        with self._lock:
+            self._items[file_path] = {"stamp": stamp, "radar": radar}
+            self._items.move_to_end(file_path)
+            while len(self._items) > self.max_items:
+                self._items.popitem(last=False)
         return radar
 
 

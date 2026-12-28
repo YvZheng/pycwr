@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 import numpy as np
 from .BaseDataProtocol.SABProtocol import dtype_sab
-from .util import _prepare_for_read, _read_all, _unpack_from_buf, _validate_offset_length, julian2date, \
-    get_radar_info, make_time_unit_str, get_radar_sitename, date2num
+from .util import (
+    _byte_moment_table, _matched_rays, _prepare_for_read, _read_all, _unpack_from_buf,
+    _validate_offset_length, date2num, get_radar_info, get_radar_sitename, julian2date, make_time_unit_str,
+)
 from ..core.NRadar import PRD
 from ..configure.pyart_config import get_metadata, get_fillvalue
 from ..configure.default_config import CINRAD_field_mapping, _LIGHT_SPEED
 from ..core.PyartRadar import Radar
+
+
+_SAB_HEADER = dtype_sab.RadialHeader()
 
 
 class SABBaseData(object):
@@ -73,7 +78,7 @@ class SABBaseData(object):
         msends = []
         nyquist = []
         unambiguous_range = []
-        buf = self._raw_buf
+        buf = memoryview(self._raw_buf)
         for pos in range(0, len(buf), self.RadialNum):
             iray = self._parse_radial_single(buf[pos:pos + self.RadialNum])
             radial.append(iray)
@@ -88,25 +93,23 @@ class SABBaseData(object):
             np.asarray(julian_date), np.asarray(msends), np.asarray(nyquist), np.asarray(unambiguous_range)
 
     def _parse_radial_single(self, radial_buf):
-        Radial = {}
-        RadialHeader, size_tmp = _unpack_from_buf(radial_buf, 0, dtype_sab.RadialHeader())
-        Radial.update(RadialHeader)
+        Radial, _ = _unpack_from_buf(radial_buf, 0, _SAB_HEADER)
         ref_offset, ref_count = _validate_offset_length(
             len(radial_buf),
-            int(RadialHeader['PtrOfReflectivity']) + dtype_sab.InfSize,
-            int(RadialHeader['GatesNumberOfReflectivity']),
+            int(Radial['PtrOfReflectivity']) + dtype_sab.InfSize,
+            int(Radial['GatesNumberOfReflectivity']),
             "SAB reflectivity block",
         )
         dop_offset, dop_count = _validate_offset_length(
             len(radial_buf),
-            int(RadialHeader['PtrOfVelocity']) + dtype_sab.InfSize,
-            int(RadialHeader['GatesNumberOfDoppler']),
+            int(Radial['PtrOfVelocity']) + dtype_sab.InfSize,
+            int(Radial['GatesNumberOfDoppler']),
             "SAB velocity block",
         )
         sw_offset, sw_count = _validate_offset_length(
             len(radial_buf),
-            int(RadialHeader['PtrOfSpectrumWidth']) + dtype_sab.InfSize,
-            int(RadialHeader['GatesNumberOfDoppler']),
+            int(Radial['PtrOfSpectrumWidth']) + dtype_sab.InfSize,
+            int(Radial['GatesNumberOfDoppler']),
             "SAB spectrum-width block",
         )
         dBZ = np.frombuffer(
@@ -135,11 +138,7 @@ class SABBaseData(object):
 
     @staticmethod
     def _decode_field(raw, base):
-        out = np.full(raw.shape, np.nan, dtype=np.float32)
-        valid = raw > 1
-        if np.any(valid):
-            out[valid] = (raw[valid].astype(np.float32) - 2.0) / 2.0 + base
-        return out
+        return _byte_moment_table(2 - 2 * base, 2, 2)[raw]
 
     def get_nyquist_velocity(self):
         """Return the per-ray Nyquist velocity."""
@@ -205,13 +204,17 @@ class SAB2NRadar(object):
         self.v_index_alone = self.get_v_idx()
         self.dBZ_index_alone = self.get_dbz_idx()
         self.dBZ_Res = self.SAB.radial[0]["GateSizeOfReflectivity"]
-        sab_elevation = self.SAB.get_elevation()
-        for index_with_dbz, index_with_v in zip(self.dBZ_index_alone, self.v_index_alone):
-            assert abs(sab_elevation[index_with_v] - sab_elevation[index_with_dbz]) < 0.5, "warning! maybe it is a problem."
-            self.interp_dBZ(index_with_dbz, index_with_v)
+        sab_elevation = self.SAB.get_elevation()[self.SAB.sweep_start_ray_index]
+        radial = list(self.SAB.radial)
+        for src, dst in zip(self.dBZ_index_alone, self.v_index_alone):
+            if dst != src + 1 or abs(sab_elevation[dst] - sab_elevation[src]) >= 0.5:
+                raise ValueError("SAB split sweeps must be adjacent and match in elevation.")
+            for source, target in _matched_rays(self.SAB, src, dst):
+                fields = dict(radial[target]["fields"], dBZ=radial[source]["fields"]["dBZ"])
+                radial[target] = dict(radial[target], fields=fields)
         keep_mask = np.ones(self.SAB.nrays, dtype=bool)
         keep_mask[self.get_remove_radial_indices()] = False
-        self.radial = [iray for iray, keep in zip(self.SAB.radial, keep_mask) if keep]
+        self.radial = [iray for iray, keep in zip(radial, keep_mask) if keep]
         self._azimuth = self.SAB.get_azimuth()[keep_mask]
         self._elevation = self.SAB.get_elevation()[keep_mask]
         self._julian_date = self.SAB._julian_date[keep_mask]
@@ -268,17 +271,8 @@ class SAB2NRadar(object):
         :param field_with_dBZ_num: source sweep index, 0-based.
         :param field_without_dBZ_num: target sweep index, 0-based.
         """
-        azimuth = self.SAB.get_azimuth()
         assert (field_with_dBZ_num + 1) == field_without_dBZ_num, "check interp sweep!"
-        dbz_az = azimuth[self.SAB.sweep_start_ray_index[field_with_dBZ_num]: \
-                         self.SAB.sweep_end_ray_index[field_with_dBZ_num] + 1]
-        v_az = azimuth[self.SAB.sweep_start_ray_index[field_without_dBZ_num]: \
-                       self.SAB.sweep_end_ray_index[field_without_dBZ_num] + 1]
-        dbz_idx = np.argmin(np.abs(dbz_az.reshape(-1, 1) - v_az.reshape(1, -1)), axis=0) + \
-                  self.SAB.sweep_start_ray_index[field_with_dBZ_num]
-        v_idx = np.arange(self.SAB.sweep_start_ray_index[field_without_dBZ_num], \
-                          self.SAB.sweep_end_ray_index[field_without_dBZ_num] + 1)
-        for ind_dbz, ind_v in zip(dbz_idx, v_idx):
+        for ind_dbz, ind_v in _matched_rays(self.SAB, field_with_dBZ_num, field_without_dBZ_num):
             self.SAB.radial[ind_v]["fields"]['dBZ'] = self.SAB.radial[ind_dbz]["fields"]['dBZ']
 
     def get_azimuth(self):
@@ -401,6 +395,8 @@ class SAB2NRadar(object):
         :param key: field name.
         """
         length = self.max_bins
+        if dat_ray is None or dat_ray.size == 0:
+            return np.full(length, np.nan)
         if key == "dBZ":
             valid, nearest = self._get_dbz_resample_index(dat_ray.size)
             out = np.full((length,), np.nan)
@@ -450,7 +446,7 @@ class SAB2NRadar(object):
                           sweep_start_ray_index=self.sweep_start_ray_index, \
                           sweep_end_ray_index=self.sweep_end_ray_index, fixed_angle=self.get_fixed_angle(), \
                           bins_per_sweep=self.bins_per_sweep, nyquist_velocity=self.get_nradar_nyquist_speed(), \
-                          frequency=self.frequency, unambiguous_range=self.get_nradar_unambiguous_range(), \
+                          frequency=self.frequency, unambiguous_range=self.get_nradar_unambiguous_range() * 1000, \
                           nrays=self.nrays, nsweeps=self.nsweeps, sitename = self.sitename,
                           pyart_radar=None, effective_earth_radius=effective_earth_radius,
                           extended_fields=self.extended_fields,

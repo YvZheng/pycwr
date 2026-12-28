@@ -174,6 +174,21 @@ def _invert_field_mapping():
 
 
 _INVERSE_FIELD_MAPPING = _invert_field_mapping()
+_CORRECTED_FIELDS = {"Zc", "Vc", "Wc", "ZDRc", "KDPc"}
+
+
+def _field_selection(prd, field_names):
+    """Freeze a one-shot iterable and normalize aliases before range selection."""
+    if field_names is None:
+        return None
+    if isinstance(field_names, str):
+        field_names = (field_names,)
+    return tuple(
+        _INVERSE_FIELD_MAPPING[name]
+        if name in _INVERSE_FIELD_MAPPING and not any(name in sweep.data_vars for sweep in prd.fields)
+        else name
+        for name in field_names
+    )
 
 
 def _normalize_prd_field_names(prd, field_names=None):
@@ -182,24 +197,16 @@ def _normalize_prd_field_names(prd, field_names=None):
         available = set(prd.available_fields(range_mode=None))
     else:
         available = {name for sweep in prd.fields for name in sweep.data_vars}
+
     def _resolve(name):
-        requested = str(name)
-        if hasattr(prd, "resolve_field_name"):
-            resolved = prd.resolve_field_name(requested, range_mode=None, required=False)
+        if name in available:
+            return name, name
+        if name not in _CORRECTED_FIELDS and hasattr(prd, "resolve_field_name"):
+            resolved = prd.resolve_field_name(name, range_mode=None, required=False)
             if resolved is not None:
-                return requested, resolved
-        if requested in available:
-            return requested, requested
-        mapped = _INVERSE_FIELD_MAPPING.get(requested)
-        if mapped is None:
-            return None, None
-        if hasattr(prd, "resolve_field_name"):
-            resolved = prd.resolve_field_name(mapped, range_mode=None, required=False)
-            if resolved is not None:
-                return mapped, resolved
-        if mapped in available:
-            return mapped, mapped
+                return name, resolved
         return None, None
+
     if field_names is None:
         ordered = []
         consumed = set()
@@ -216,8 +223,8 @@ def _normalize_prd_field_names(prd, field_names=None):
         return ordered
 
     resolved = []
-    for name in field_names:
-        requested, source = _resolve(name)
+    for name in _field_selection(prd, field_names):
+        requested, _ = _resolve(name)
         if requested is not None:
             resolved.append(requested)
             continue
@@ -227,6 +234,9 @@ def _normalize_prd_field_names(prd, field_names=None):
 
 def _resolve_export_source_field(prd, sweep, field_name, range_mode=None):
     """Resolve the actual PRD field used to satisfy one export field."""
+    # QC may cover only a subset of sweeps. Never label raw data as corrected.
+    if field_name in _CORRECTED_FIELDS and field_name not in prd.fields[sweep]:
+        return None
     if hasattr(prd, "resolve_field_name"):
         return prd.resolve_field_name(field_name, sweep=sweep, range_mode=range_mode, required=False)
     available = set(prd.available_fields(sweep=sweep, range_mode=range_mode))
@@ -247,7 +257,8 @@ def _isoformat_datetime(value):
     """Return an ISO-8601 string for a scalar datetime-like value."""
     array = np.asarray(value)
     if np.issubdtype(array.dtype, np.datetime64):
-        return np.datetime_as_string(array.astype("datetime64[ns]"), unit="s") + "Z"
+        stamp = np.datetime_as_string(array.astype("datetime64[ns]"), unit="ns")
+        return stamp.rstrip("0").rstrip(".") + "Z"
     return str(value)
 
 
@@ -286,6 +297,16 @@ def _xradar_coordinate_attrs(prd, common_range):
     )
 
 
+def _moment_attrs(attrs, data):
+    """Prevent NetCDF readers from masking observations outside generic limits."""
+    if ("valid_min" in attrs and np.any(data < attrs["valid_min"])) or (
+        "valid_max" in attrs and np.any(data > attrs["valid_max"])
+    ):
+        attrs.pop("valid_min", None)
+        attrs.pop("valid_max", None)
+    return attrs
+
+
 def _xradar_moment_attrs(field_name, fallback_attrs):
     """Return xradar-aligned attrs for a radar moment field."""
     model = _import_xradar_model()
@@ -297,14 +318,6 @@ def _xradar_moment_attrs(field_name, fallback_attrs):
     attrs = copy.deepcopy(fallback_attrs)
     attrs["coordinates"] = "elevation azimuth range time"
     return attrs
-
-
-def _to_python_datetimes(values):
-    """Convert a datetime coordinate array to Python datetimes."""
-    array = np.asarray(values)
-    if np.issubdtype(array.dtype, np.datetime64):
-        return array.astype("datetime64[us]").astype(object)
-    return array.astype(object)
 
 
 def _resolve_range_index(common_range, field_range):
@@ -375,6 +388,11 @@ def _default_scan_metadata(prd):
     return scan_type, latitude, longitude, altitude, metadata, sweep_mode, sweep_number, fixed_angle
 
 
+def _frequency_hz(prd):
+    """Convert the scalar PRD frequency from GHz to CF/Radial Hz."""
+    return np.array([prd.scan_info["frequency"].item() * 1e9], dtype=np.float32)
+
+
 def _build_instrument_parameters(prd, template_radar=None):
     """Create instrument parameter dictionaries for a PRD export."""
     if template_radar is not None and getattr(template_radar, "instrument_parameters", None) is not None:
@@ -392,7 +410,7 @@ def _build_instrument_parameters(prd, template_radar=None):
         rays_per_sweep,
     )
     frequency = get_metadata("frequency")
-    frequency["data"] = np.array([float(np.asarray(prd.scan_info["frequency"].values))], dtype=np.float32)
+    frequency["data"] = _frequency_hz(prd)
     return {
         "nyquist_velocity": nyquist_velocity,
         "unambiguous_range": unambiguous_range,
@@ -424,10 +442,10 @@ def build_radar_from_prd(prd, range_mode=None, field_names=None, radar_class=Non
 
     for sweep in prd.scan_info.sweep.values:
         sweep_dataset = prd.fields[int(sweep)]
-        sweep_size = int(sweep_dataset.sizes["time"])
+        sweep_size = sweep_dataset["time"].size
         sweep_starts.append(ray_offset)
         sweep_ends.append(ray_offset + sweep_size - 1)
-        time_chunks.append(_to_python_datetimes(sweep_dataset["time"].values))
+        time_chunks.append(sweep_dataset["time"].values)
         azimuth_chunks.append(np.asarray(sweep_dataset["azimuth"].values, dtype=np.float32))
         elevation_chunks.append(np.asarray(sweep_dataset["elevation"].values, dtype=np.float32))
 
@@ -445,10 +463,13 @@ def build_radar_from_prd(prd, range_mode=None, field_names=None, radar_class=Non
         ray_offset += sweep_size
 
     dts = np.concatenate(time_chunks)
-    units = make_time_unit_str(min(dts))
+    origin = dts.min()
+    if isinstance(origin, np.datetime64):
+        origin = origin.astype("datetime64[s]").item()
+    units = make_time_unit_str(origin)
     time = get_metadata("time")
     time["units"] = units
-    time["data"] = date2num(dts, units).astype("float32")
+    time["data"] = date2num(dts, units)
 
     _range = get_metadata("range")
     _range["data"] = common_range.astype("float32")
@@ -474,7 +495,7 @@ def build_radar_from_prd(prd, range_mode=None, field_names=None, radar_class=Non
     fill_value = get_fillvalue()
     for field_name in field_names:
         target_name = _canonical_field_name(field_name)
-        field_metadata = get_metadata(target_name)
+        field_metadata = _moment_attrs(get_metadata(target_name), field_buffers[target_name])
         field_metadata["data"] = np.ma.masked_array(
             field_buffers[target_name],
             mask=np.isnan(field_buffers[target_name]),
@@ -528,6 +549,7 @@ def export_pyart_radar(
     strict=False,
 ):
     """Export a PRD volume to an upstream or bundled Radar object."""
+    field_names = _field_selection(prd, field_names)
     if hasattr(prd, "_resolve_export_range_mode"):
         range_mode = prd._resolve_export_range_mode(field_names=field_names, range_mode=range_mode)
     radar_class, is_external = resolve_pyart_radar_class(use_external=use_external, strict=strict)
@@ -581,7 +603,7 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
                 "azimuth": ("time", np.asarray(reference_field.azimuth.values, dtype=np.float32)),
                 "elevation": ("time", np.asarray(reference_field.elevation.values, dtype=np.float32)),
                 "range": ("range", common_range),
-                "frequency": ("frequency", np.array([float(np.asarray(prd.scan_info["frequency"].values))], dtype=np.float32)),
+                "frequency": ("frequency", _frequency_hz(prd)),
             },
             attrs={
                 "site_name": prd.metadata["site_name"],
@@ -598,8 +620,6 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
         dataset["follow_mode"] = xr.DataArray(str(np.asarray(prd.scan_info["follow_mode"].values[sweep])))
         dataset["prt_mode"] = xr.DataArray(str(np.asarray(prd.scan_info["prt_mode"].values[sweep])))
         dataset["sweep_fixed_angle"] = xr.DataArray(float(np.asarray(prd.scan_info["fixed_angle"].values[sweep])), attrs=copy.deepcopy(DEFAULT_METADATA["fixed_angle"]))
-        dataset["nyquist_velocity"] = xr.DataArray(float(np.asarray(prd.scan_info["nyquist_velocity"].values[sweep])), attrs=copy.deepcopy(DEFAULT_METADATA["nyquist_velocity"]))
-        dataset["unambiguous_range"] = xr.DataArray(float(np.asarray(prd.scan_info["unambiguous_range"].values[sweep])), attrs=copy.deepcopy(DEFAULT_METADATA["unambiguous_range"]))
         dataset["latitude"].attrs = latitude_attrs
         dataset["longitude"].attrs = longitude_attrs
         dataset["altitude"].attrs = altitude_attrs
@@ -615,7 +635,7 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
             dataset[_xradar_field_name(field_name)] = xr.DataArray(
                 field_data,
                 dims=("time", "range"),
-                attrs=_xradar_moment_attrs(field_name, field.attrs),
+                attrs=_moment_attrs(_xradar_moment_attrs(field_name, field.attrs), field_data),
             )
             dataset[_xradar_field_name(field_name)].encoding["_FillValue"] = get_fillvalue()
         if model is not None:
@@ -625,6 +645,11 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
             dataset = dataset.assign_coords(location_coords)
             dataset.attrs["site_name"] = prd.metadata["site_name"]
             dataset.attrs["range_mode"] = range_mode
+        # xradar's conform step drops optional scalar instrument parameters.
+        for name in ("nyquist_velocity", "unambiguous_range"):
+            dataset[name] = xr.DataArray(
+                float(prd.scan_info[name].values[sweep]), attrs=copy.deepcopy(DEFAULT_METADATA[name])
+            )
         if np.issubdtype(dataset["time"].dtype, np.datetime64):
             # xarray owns CF time units/calendar during datetime serialization.
             # Keeping these keys in attrs causes to_netcdf() to fail.
@@ -638,6 +663,7 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
 
 def export_xradar_tree(prd, range_mode=None, field_names=None, strict=True):
     """Export a PRD volume as a DataTree suitable for xradar-style workflows."""
+    field_names = _field_selection(prd, field_names)
     if hasattr(prd, "_resolve_export_range_mode"):
         range_mode = prd._resolve_export_range_mode(field_names=field_names, range_mode=range_mode)
     datatree_class = _import_datatree_class()
@@ -677,7 +703,7 @@ def export_xradar_tree(prd, range_mode=None, field_names=None, strict=True):
                 "platform_type": xr.DataArray(str(prd.metadata["platform_type"])),
                 "instrument_type": xr.DataArray(str(prd.metadata["instrument_type"])),
                 "primary_axis": xr.DataArray(str(prd.metadata["primary_axis"])),
-                "frequency": xr.DataArray(np.array([float(np.asarray(prd.scan_info["frequency"].values))], dtype=np.float32), dims=("frequency",)),
+                "frequency": xr.DataArray(_frequency_hz(prd), dims=("frequency",), attrs={"units": "s-1"}),
             },
             coords={"sweep": np.arange(prd.nsweeps, dtype=np.int32)},
             attrs={

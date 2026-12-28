@@ -6,10 +6,6 @@ import os
 from pathlib import Path
 import re
 
-import matplotlib.pyplot as plt
-from matplotlib import font_manager
-from matplotlib.colorbar import ColorbarBase
-from matplotlib.colors import BoundaryNorm, ListedColormap
 try:
     import tomllib
 except ImportError:  # pragma: no cover
@@ -750,6 +746,8 @@ def _circle_lonlat(lon, lat, radius_m, npts=180):
 
 
 def _save_figure(fig, output_path, dpi=180, bbox_inches="tight"):
+    import matplotlib.pyplot as plt
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_kwargs = {"dpi": dpi}
@@ -761,12 +759,16 @@ def _save_figure(fig, output_path, dpi=180, bbox_inches="tight"):
 
 
 def _get_reference_font():
+    from matplotlib import font_manager
+
     available = {font.name for font in font_manager.fontManager.ttflist}
     family = next((name for name in _REFERENCE_FONT_CANDIDATES if name in available), "DejaVu Sans")
     return font_manager.FontProperties(family=family)
 
 
 def _build_reference_cr_colormap():
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
     cmap = ListedColormap(_REFERENCE_CR_COLORS, name="reference_cr")
     cmap.set_bad((1.0, 1.0, 1.0, 0.0))
     norm = BoundaryNorm(_REFERENCE_CR_BOUNDS, cmap.N, clip=True)
@@ -796,6 +798,8 @@ def _format_reference_time(target_time):
 
 
 def _draw_reference_colorbar(fig, cmap, norm, font_properties):
+    from matplotlib.colorbar import ColorbarBase
+
     nd_ax = fig.add_axes([0.045, 0.565, 0.02, 0.04])
     nd_ax.set_facecolor("white")
     for spine in nd_ax.spines.values():
@@ -831,6 +835,8 @@ def _draw_reference_colorbar(fig, cmap, norm, font_properties):
 
 
 def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canvas_px=None):
+    import matplotlib.pyplot as plt
+
     from cartopy.mpl.ticker import LatitudeFormatter, LongitudeFormatter
 
     from ..configure.location_config import get_cn_shp_info
@@ -939,6 +945,8 @@ def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canv
 
 
 def plot_network_overview(selected_radars, worker_results, lon_min, lon_max, lat_min, lat_max, output_path, field_name="dBZ"):
+    import matplotlib.pyplot as plt
+
     fig, ax = plt.subplots(figsize=(8, 7))
     for radar_item, result in zip(selected_radars, worker_results):
         ax.scatter(result["radar_lon"], result["radar_lat"], s=32, c="black")
@@ -971,6 +979,8 @@ def plot_network_overview(selected_radars, worker_results, lon_min, lon_max, lat
 
 
 def _plot_2d_field(lon, lat, data, title, output_path, cmap="viridis", vmin=None, vmax=None):
+    import matplotlib.pyplot as plt
+
     fig, ax = plt.subplots(figsize=(8, 6))
     mesh = ax.pcolormesh(lon, lat, np.asarray(data, dtype=np.float64), shading="auto", cmap=cmap, vmin=vmin, vmax=vmax)
     fig.colorbar(mesh, ax=ax, shrink=0.9)
@@ -982,6 +992,8 @@ def _plot_2d_field(lon, lat, data, title, output_path, cmap="viridis", vmin=None
 
 
 def plot_network_level_diagnostic(lon, lat, level_height, cappi, coverage_count, blind_mask, output_path, field_title="CAPPI"):
+    import matplotlib.pyplot as plt
+
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
     dbz_range = CINRAD_field_normvar.get("dBZ", (0.0, 75.0))
     mesh = axes[0].pcolormesh(lon, lat, np.asarray(cappi, dtype=np.float64), shading="auto",

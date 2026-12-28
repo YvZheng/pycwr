@@ -112,6 +112,8 @@ def as_numpy(value):
         return None
     if hasattr(value, "values"):
         value = value.values
+    if np.ma.isMaskedArray(value):
+        return np.ma.asarray(value, dtype=np.float64).filled(np.nan)
     return np.asarray(value)
 
 

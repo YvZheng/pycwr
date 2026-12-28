@@ -13,7 +13,7 @@ from ..core.RadarProduct import PRODUCT_REFERENCE_NOTES, derive_et, derive_vil
 from ..core.transforms import  antenna_to_cartesian_cwr, cartesian_to_geographic_aeqd,\
     antenna_vectors_to_cartesian_cwr, antenna_vectors_to_cartesian_rhi, cartesian_to_antenna_cwr,\
     antenna_vectors_to_cartesian_vcs, geographic_to_cartesian_aeqd, resolve_effective_earth_radius
-from .interop import build_xradar_sweep_datasets, export_pyart_radar, export_xradar_tree
+from .interop import _field_selection, build_xradar_sweep_datasets, export_pyart_radar, export_xradar_tree
 try:
     from .RadarGridC import get_CR_xy, get_CAPPI_xy, get_CAPPI_3d, get_mosaic_CAPPI_3d
 except ImportError:
@@ -70,7 +70,7 @@ class PRD(object):
         modified, do this prior to accessing this attribute or use
         :py:func:`init_rays_per_sweep` to reset the attribute.
     nyquist_velocity: numpy array (nsweeps) (m/s)
-    unambiguous_range:numpy array (nsweeps) (m/s)
+    unambiguous_range:numpy array (nsweeps) (m)
     frequency: constant (GHZ)
     extended_fields : dict
         Optional sidecar storage for native-range fields that are longer than
@@ -275,6 +275,12 @@ class PRD(object):
                 return "native"
         return "aligned"
 
+    def _prepare_export(self, field_names, range_mode, force_rebuild):
+        if force_rebuild:
+            self._invalidate_cached_views()
+        field_names = _field_selection(self, field_names)
+        return field_names, self._resolve_export_range_mode(field_names, range_mode)
+
     def to_pyart_radar(
         self,
         range_mode=None,
@@ -284,14 +290,14 @@ class PRD(object):
         force_rebuild=False,
     ):
         """Export the PRD volume as a Py-ART Radar object."""
-        range_mode = self._resolve_export_range_mode(field_names=field_names, range_mode=range_mode)
+        field_names, range_mode = self._prepare_export(field_names, range_mode, force_rebuild)
         cache_key = (
             range_mode,
-            None if field_names is None else tuple(field_names),
+            field_names,
             use_external,
             bool(strict),
         )
-        if not force_rebuild and cache_key in self._pyart_cache:
+        if cache_key in self._pyart_cache:
             return self._pyart_cache[cache_key]
         radar = export_pyart_radar(
             self,
@@ -455,9 +461,9 @@ class PRD(object):
 
     def to_xradar_sweeps(self, range_mode=None, field_names=None, force_rebuild=False):
         """Export the PRD volume as sweep-level xarray datasets."""
-        range_mode = self._resolve_export_range_mode(field_names=field_names, range_mode=range_mode)
-        cache_key = ("datasets", range_mode, None if field_names is None else tuple(field_names))
-        if not force_rebuild and cache_key in self._xradar_cache:
+        field_names, range_mode = self._prepare_export(field_names, range_mode, force_rebuild)
+        cache_key = ("datasets", range_mode, field_names)
+        if cache_key in self._xradar_cache:
             return self._xradar_cache[cache_key]
         datasets = build_xradar_sweep_datasets(self, range_mode=range_mode, field_names=field_names)
         self._xradar_cache[cache_key] = datasets
@@ -465,9 +471,9 @@ class PRD(object):
 
     def to_xradar(self, range_mode=None, field_names=None, strict=True, force_rebuild=False):
         """Export the PRD volume as a DataTree for xradar-style workflows."""
-        range_mode = self._resolve_export_range_mode(field_names=field_names, range_mode=range_mode)
-        cache_key = ("tree", range_mode, None if field_names is None else tuple(field_names), bool(strict))
-        if not force_rebuild and cache_key in self._xradar_cache:
+        field_names, range_mode = self._prepare_export(field_names, range_mode, force_rebuild)
+        cache_key = ("tree", range_mode, field_names, bool(strict))
+        if cache_key in self._xradar_cache:
             return self._xradar_cache[cache_key]
         tree = export_xradar_tree(self, range_mode=range_mode, field_names=field_names, strict=strict)
         self._xradar_cache[cache_key] = tree
@@ -1325,6 +1331,19 @@ class PRD(object):
         )
         return range_mode, fillvalue, level_heights, GridV
 
+    def _set_product_axes(self, coordinates, *replaced):
+        """Check every shared axis before changing any product coordinates."""
+        for axis, values in coordinates.items():
+            if axis not in self.product.coords or np.array_equal(self.product.coords[axis].values, values):
+                continue
+            for name, field in self.product.data_vars.items():
+                if name not in replaced and axis in field.dims:
+                    raise ValueError(f"Cannot change {axis} shared with {name}. Use the same grid.")
+            if len(values) != self.product.sizes[axis]:
+                raise ValueError(f"Cannot resize existing product dimension {axis}.")
+        for axis, values in coordinates.items():
+            self.product.coords[axis] = values
+
     def add_product_CR_xy(self, XRange, YRange, range_mode=None):
         """
         Compute composite reflectivity on a Cartesian grid.
@@ -1342,8 +1361,7 @@ class PRD(object):
                           radar_height, GridX.astype(np.float64), GridY.astype(np.float64), -999.,
                           self.effective_earth_radius)
         product_name = self._product_name("CR", range_mode)
-        self.product.coords["x_cr"] = XRange
-        self.product.coords["y_cr"] = YRange
+        self._set_product_axes({"x_cr": XRange, "y_cr": YRange}, product_name)
         self.product[product_name] = (('x_cr', 'y_cr'), np.where(GridV==fillvalue, np.nan, GridV))
         self.product.coords["x_cr"].attrs = {'units': 'meters',
                                             'standard_name': 'CR_product_x_axis ',
@@ -1379,8 +1397,7 @@ class PRD(object):
                              GridX.astype(np.float64), GridY.astype(np.float64), level_height, fillvalue,
                              self.effective_earth_radius)
         product_name = self._product_name("CAPPI_%d" % level_height, range_mode)
-        self.product.coords["x_cappi_%d"%level_height] = XRange
-        self.product.coords["y_cappi_%d"%level_height] = YRange
+        self._set_product_axes({"x_cappi_%d"%level_height: XRange, "y_cappi_%d"%level_height: YRange}, product_name)
         self.product[product_name] = (("x_cappi_%d"%level_height, "y_cappi_%d"%level_height),
                                       np.where(GridV==fillvalue, np.nan, GridV))
         self.product.coords["x_cappi_%d"%level_height].attrs = {'units': 'meters',
@@ -1426,10 +1443,8 @@ class PRD(object):
             fillvalue,
             self.effective_earth_radius,
         )
-        self.product.coords["z_cappi"] = level_heights
-        self.product.coords["x_cappi_3d"] = XRange
-        self.product.coords["y_cappi_3d"] = YRange
         product_name = self._product_name("CAPPI_3D", range_mode)
+        self._set_product_axes({"z_cappi": level_heights, "x_cappi_3d": XRange, "y_cappi_3d": YRange}, product_name)
         self.product[product_name] = (
             ("z_cappi", "x_cappi_3d", "y_cappi_3d"),
             np.where(GridV == fillvalue, np.nan, GridV),
@@ -1481,8 +1496,7 @@ class PRD(object):
             blind_method=blind_method,
         )
         product_name = self._product_name("VIL", range_mode)
-        self.product.coords["x_vil"] = XRange
-        self.product.coords["y_vil"] = YRange
+        self._set_product_axes({"x_vil": XRange, "y_vil": YRange}, product_name)
         self.product[product_name] = (
             ("x_vil", "y_vil"),
             derive_vil(GridV, level_heights, fillvalue=fillvalue, min_dbz=min_dbz, max_dbz_cap=max_dbz_cap),
@@ -1538,8 +1552,7 @@ class PRD(object):
         )
         product_name = self._product_name("ET", range_mode)
         topped_name = self._product_name("ET_TOPPED", range_mode)
-        self.product.coords["x_et"] = XRange
-        self.product.coords["y_et"] = YRange
+        self._set_product_axes({"x_et": XRange, "y_et": YRange}, product_name, topped_name)
         self.product[product_name] = (("x_et", "y_et"), et_value)
         self.product[topped_name] = (("x_et", "y_et"), np.asarray(et_topped, dtype=np.uint8))
         self.product.coords["x_et"].attrs = {
@@ -1768,8 +1781,7 @@ class PRD(object):
                           radar_height, GridX.astype(np.float64), GridY.astype(np.float64), -999.,
                           self.effective_earth_radius)
         product_name = self._product_name("CR_geo", range_mode)
-        self.product.coords["lon_cr"] = XLon
-        self.product.coords["lat_cr"] = YLat
+        self._set_product_axes({"lon_cr": XLon, "lat_cr": YLat}, product_name)
         self.product[product_name] = (('lon_cr', 'lat_cr'), np.where(GridV == fillvalue, np.nan, GridV))
         self.product.coords["lon_cr"].attrs = {'units': 'degrees',
                                              'standard_name': 'CR_product_lon_axis ',
@@ -1805,8 +1817,7 @@ class PRD(object):
                              GridX.astype(np.float64), GridY.astype(np.float64), level_height, fillvalue,
                              self.effective_earth_radius)
         product_name = self._product_name("CAPPI_geo_%d" % level_height, range_mode)
-        self.product.coords["lon_cappi_%d" % level_height] = XLon
-        self.product.coords["lat_cappi_%d" % level_height] = YLat
+        self._set_product_axes({"lon_cappi_%d" % level_height: XLon, "lat_cappi_%d" % level_height: YLat}, product_name)
         self.product[product_name] = (("lon_cappi_%d" % level_height, "lat_cappi_%d" % level_height),
                                       np.where(GridV == fillvalue, np.nan, GridV))
         self.product.coords["lon_cappi_%d" % level_height].attrs = {'units': 'degrees',
@@ -1842,8 +1853,7 @@ class PRD(object):
             blind_method=blind_method,
         )
         product_name = self._product_name("VIL_geo", range_mode)
-        self.product.coords["lon_vil"] = XLon
-        self.product.coords["lat_vil"] = YLat
+        self._set_product_axes({"lon_vil": XLon, "lat_vil": YLat}, product_name)
         self.product[product_name] = (
             ("lon_vil", "lat_vil"),
             derive_vil(GridV, level_heights, fillvalue=fillvalue, min_dbz=min_dbz, max_dbz_cap=max_dbz_cap),
@@ -1897,8 +1907,7 @@ class PRD(object):
         )
         product_name = self._product_name("ET_geo", range_mode)
         topped_name = self._product_name("ET_TOPPED_geo", range_mode)
-        self.product.coords["lon_et"] = XLon
-        self.product.coords["lat_et"] = YLat
+        self._set_product_axes({"lon_et": XLon, "lat_et": YLat}, product_name, topped_name)
         self.product[product_name] = (("lon_et", "lat_et"), et_value)
         self.product[topped_name] = (("lon_et", "lat_et"), np.asarray(et_topped, dtype=np.uint8))
         self.product.coords["lon_et"].attrs = {

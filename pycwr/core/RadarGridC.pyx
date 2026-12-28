@@ -2,6 +2,7 @@ from libc.math cimport sin, cos, asin, acos, tan, atan2, sqrt, fabs, isfinite, N
 import numpy as np
 cimport numpy as cnp
 import cython
+from .RadarGrid import _check_grid, _check_sweep, _check_volume, _composite
 
 cdef double PI = 3.141592653589793
 cdef double DEG2RAD = PI / 180.0
@@ -316,6 +317,10 @@ def ppi_to_grid(cnp.ndarray[cnp.float64_t, ndim=1] azimuth, cnp.ndarray[cnp.floa
     :param fillvalue: fill value used in ``mat_ppi``
     :return:
     """
+    _check_grid(GridX, GridY)
+    _check_sweep(azimuth, ranges, mat_ppi)
+    if np.ma.isMaskedArray(mat_ppi):
+        mat_ppi = mat_ppi.filled(fillvalue)
     cdef int naz = azimuth.shape[0]
     cdef int nrange = ranges.shape[0]
     cdef int Nx = GridX.shape[0]
@@ -370,6 +375,10 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
     :param fillvalue: fill value.
     :return:
     """
+    _check_grid(GridX, GridY)
+    _check_volume(vol_azimuth, vol_range, fix_elevation, vol_value)
+    vol_value = [np.ma.asarray(v, dtype=np.float64).filled(fillvalue)
+                 if np.ma.isMaskedArray(v) else v for v in vol_value]
     cdef int Ne = fix_elevation.shape[0]
     cdef int Nx = GridX.shape[0]
     cdef int Ny = GridX.shape[1]
@@ -557,7 +566,7 @@ def get_mosaic_CAPPI_3d(
     cdef cnp.float64_t[:, :, :] radar_value_view
     cdef object radar_radius = effective_earth_radius
     cdef int iradar, ilevel, ix, iy
-    if not (len(vol_azimuth) == len(vol_range) == len(fix_elevation) == len(vol_value) == nradar):
+    if not (len(vol_azimuth) == len(vol_range) == len(fix_elevation) == len(vol_value) == len(radar_x) == len(radar_y) == nradar):
         raise ValueError("Radar volume lists and radar position arrays must have the same length.")
     if radar_radius is None:
         radar_radius = [None] * nradar
@@ -608,17 +617,5 @@ def get_CR_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_ele
     :param fillvalue: fill value.
     :return:
     """
-    cdef int Ne = fix_elevation.shape[0]
-    cdef int Nx = GridX.shape[0]
-    cdef int Ny = GridY.shape[1]
-    cdef cnp.ndarray GridValue = np.zeros([Ne, Nx, Ny], dtype=np.float64)
-    cdef int ie
-    for ie in range(Ne):
-        GridValue[ie,:,:] = ppi_to_grid(vol_azimuth[ie], vol_range[ie], fix_elevation[ie],
-                                       vol_value[ie], radar_height, GridX, GridY, fillvalue, effective_earth_radius)
-
-    GridValue = np.where(GridValue == fillvalue, np.nan, GridValue)
-    valid_mask = ~np.isnan(GridValue)
-    GridValue = np.max(np.where(valid_mask, GridValue, -np.inf), axis=0)
-    GridValue = np.where(valid_mask.any(axis=0), GridValue, fillvalue)
-    return GridValue
+    return _composite(ppi_to_grid, vol_azimuth, vol_range, fix_elevation, vol_value,
+                      radar_height, GridX, GridY, fillvalue, effective_earth_radius)

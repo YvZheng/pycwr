@@ -33,12 +33,23 @@ def _pad_last_axis(data, pad):
     return np.pad(data, pad_width, mode="constant", constant_values=np.nan)
 
 
+def _reduce_windows(windows, reducer):
+    """Leave empty radar windows missing without invoking a reduction on them."""
+    present = np.any(~np.isnan(windows), axis=-1)
+    if present.all():
+        return reducer(windows, axis=-1)
+    result = np.full(windows.shape[:-1], np.nan)
+    if present.any():
+        result[present] = reducer(windows[present], axis=-1)
+    return result
+
+
 def _nanmedian_last_axis(data, window):
     window = _normalize_window(window)
     pad = window // 2
     padded = _pad_last_axis(data, pad)
     windows = sliding_window_view(padded, window_shape=window, axis=-1)
-    return np.nanmedian(windows, axis=-1)
+    return _reduce_windows(windows, np.nanmedian)
 
 
 def _nanmean_last_axis(data, window):
@@ -46,7 +57,7 @@ def _nanmean_last_axis(data, window):
     pad = window // 2
     padded = _pad_last_axis(data, pad)
     windows = sliding_window_view(padded, window_shape=window, axis=-1)
-    return np.nanmean(windows, axis=-1)
+    return _reduce_windows(windows, np.nanmean)
 
 
 def smooth_phidp(phidp, mask=None, median_window=5, fit_window=7, enforce_monotonic=True):
@@ -56,7 +67,7 @@ def smooth_phidp(phidp, mask=None, median_window=5, fit_window=7, enforce_monoto
     phase = _as_float_array(phidp)
     valid = np.isfinite(phase)
     if mask is not None:
-        valid &= np.asarray(mask, dtype=bool)
+        valid &= np.ma.asarray(mask, dtype=bool).filled(False)
     phase = np.where(valid, phase, np.nan)
     phase = _nanmedian_last_axis(phase, median_window)
     phase = _nanmean_last_axis(phase, fit_window)
@@ -130,7 +141,7 @@ def phidp_texture(phidp, window=7):
     pad = window // 2
     padded = _pad_last_axis(phase, pad)
     windows = sliding_window_view(padded, window_shape=window, axis=-1)
-    return np.nanstd(windows, axis=-1)
+    return _reduce_windows(windows, np.nanstd)
 
 
 def build_meteo_mask(
@@ -209,7 +220,7 @@ def despeckle_mask(mask, min_size=9, connectivity=8):
     """
     Remove small connected components from a boolean mask.
     """
-    binary_mask = np.asarray(mask, dtype=bool)
+    binary_mask = np.ma.asarray(mask, dtype=bool).filled(False)
     if not np.any(binary_mask):
         return binary_mask.copy()
 

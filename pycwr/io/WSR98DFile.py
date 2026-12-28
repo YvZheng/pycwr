@@ -7,6 +7,8 @@ from collections import OrderedDict
 import numpy as np
 from .BaseDataProtocol.WSR98DProtocol import dtype_98D
 from .util import (
+    _byte_moment_table,
+    _matched_rays,
     _prepare_for_read,
     _read_all,
     _read_exact,
@@ -338,18 +340,18 @@ class WSR98DBaseData(object):
                 raise ValueError("WSR98D moment payload length does not match the bin length.")
             if int(Momheader['Scale']) == 0:
                 raise ValueError("WSR98D moment scale cannot be zero.")
+            field_name = flag_to_product.get(Momheader['DataType'])
+            if field_name is None or Momheader['DataType'] > 35:
+                continue
+            offset, scale = Momheader['Offset'], Momheader['Scale']
             if Momheader['BinLength'] == 1:
-                dat_tmp = np.frombuffer(Data_buf, dtype=np.uint8, count=data_len)
+                raw = np.frombuffer(Data_buf, dtype=np.uint8)
+                dat = _byte_moment_table(offset, scale, 5)[raw]
             else:
-                dat_tmp = np.frombuffer(Data_buf, dtype='<u2', count=data_len // 2)
-            if Momheader['DataType'] <= 35:
-                dat = np.full(dat_tmp.shape, np.nan, dtype=np.float32)
-                valid = dat_tmp >= 5
-                if np.any(valid):
-                    dat[valid] = (dat_tmp[valid].astype(np.float32) - Momheader['Offset']) / Momheader['Scale']
-                field_name = flag_to_product.get(int(Momheader['DataType']))
-                if field_name is not None:
-                    radial_var[field_name] = dat
+                raw = np.frombuffer(Data_buf, dtype='<u2')
+                dat = (raw.astype(np.float32) - offset) / scale
+                dat[raw < 5] = np.nan
+            radial_var[field_name] = dat
         return radial_var, pos
 
     def get_nyquist_velocity(self):
@@ -434,12 +436,16 @@ class WSR98D2NRadar(object):
         self.dBZ_index_alone = np.array([source for source, _ in self._paired_sweeps], dtype=np.int32)
         self.v_index_alone = np.array([target for _, target in self._paired_sweeps], dtype=np.int32)
 
-        for index_with_dbz, index_with_v in self._paired_sweeps:
-            self.interp_dBZ(index_with_dbz, index_with_v)
+        # Preserve the raw volume. Only copy dictionaries for paired rays.
+        radial = list(self.WSR98D.radial)
+        for src, dst in self._paired_sweeps:
+            for source, target in _matched_rays(self.WSR98D, src, dst):
+                fields = {**radial[source]["fields"], **radial[target]["fields"]}
+                radial[target] = dict(radial[target], fields=fields)
 
         keep_mask = np.ones(self.WSR98D.nrays, dtype=bool)
         keep_mask[self.get_remove_radial_indices()] = False
-        self.radial = [iray for iray, keep in zip(self.WSR98D.radial, keep_mask) if keep]
+        self.radial = [iray for iray, keep in zip(radial, keep_mask) if keep]
         self._azimuth = self.WSR98D.get_azimuth()[keep_mask]
         self._elevation = self.WSR98D.get_elevation()[keep_mask]
         self._seconds = self.WSR98D._seconds[keep_mask]
@@ -456,7 +462,7 @@ class WSR98D2NRadar(object):
         self.scan_type = self.WSR98D.get_scan_type()
         self.latitude, self.longitude, self.altitude, self.frequency = \
             self.WSR98D.get_latitude_longitude_altitude_frequency()
-        self.header = self.WSR98D.header
+        self.header = self.WSR98D.header.copy()
         self.header['CutConfig'] = np.delete(self.header['CutConfig'], self.dBZ_index_alone)
         self.bins_per_sweep = self.get_nbins_per_sweep()
         self.max_bins = self.bins_per_sweep.max()
@@ -553,20 +559,8 @@ class WSR98D2NRadar(object):
         :param field_with_dBZ_num: source sweep index, 0-based.
         :param field_without_dBZ_num: target sweep index, 0-based.
         """
-        azimuth = self.WSR98D.get_azimuth()
-        dbz_az = azimuth[self.WSR98D.sweep_start_ray_index[field_with_dBZ_num]: \
-                         self.WSR98D.sweep_end_ray_index[field_with_dBZ_num] + 1]
-        v_az = azimuth[self.WSR98D.sweep_start_ray_index[field_without_dBZ_num]: \
-                       self.WSR98D.sweep_end_ray_index[field_without_dBZ_num] + 1]
-        dbz_idx = np.argmin(np.abs(dbz_az.reshape(-1, 1) - v_az.reshape(1, -1)), axis=0) + \
-                  self.WSR98D.sweep_start_ray_index[field_with_dBZ_num]
-
-        v_idx = np.arange(self.WSR98D.sweep_start_ray_index[field_without_dBZ_num], \
-                          self.WSR98D.sweep_end_ray_index[field_without_dBZ_num] + 1)
-        keys = self.WSR98D.radial[self.WSR98D.sweep_start_ray_index[field_with_dBZ_num]]['fields'].keys()
-        for ind_dbz, ind_v in zip(dbz_idx, v_idx):
-            for ikey in keys:
-                self.WSR98D.radial[ind_v]["fields"][ikey] = self.WSR98D.radial[ind_dbz]["fields"][ikey]
+        for source, target in _matched_rays(self.WSR98D, field_with_dBZ_num, field_without_dBZ_num):
+            self.WSR98D.radial[target]["fields"].update(self.WSR98D.radial[source]["fields"])
 
     def get_azimuth(self):
         """Return the azimuth angle for each retained ray."""
@@ -718,7 +712,7 @@ class WSR98D2NRadar(object):
         :param flag_match: whether Doppler and reflectivity resolutions match.
         """
         length = self.max_bins
-        if dat_ray is None:
+        if dat_ray is None or dat_ray.size == 0:
             return np.full((length,), np.nan)
 
         if not flag_match and key == "dBZ":

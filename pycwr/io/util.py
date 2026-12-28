@@ -1,15 +1,37 @@
+import re
 import struct
 import bz2
 import gzip
 import zipfile
 import datetime
 import os
+from functools import lru_cache
 import numpy as np
 from ..configure.location_config import radar_info
 
 
 DEFAULT_MAX_READ_BYTES = int(os.environ.get("PYCWR_MAX_READ_BYTES", str(256 * 1024 * 1024)))
 DEFAULT_CHUNK_SIZE = 1024 * 1024
+
+
+@lru_cache(maxsize=64)
+def _byte_moment_table(offset, scale, first_valid):
+    """Decode all one-byte codes once per encoding, including missing codes."""
+    values = (np.arange(256, dtype=np.float32) - offset) / scale
+    values[:first_valid] = np.nan
+    values.flags.writeable = False
+    return values
+
+
+def _matched_rays(raw, source_sweep, target_sweep):
+    """Match split sweeps by circular distance, including rays across north."""
+    start, end = raw.sweep_start_ray_index, raw.sweep_end_ray_index
+    azimuth = raw.get_azimuth()
+    source = azimuth[start[source_sweep]:end[source_sweep] + 1] % 360
+    target = azimuth[start[target_sweep]:end[target_sweep] + 1] % 360
+    delta = np.abs(source[:, None] - target[None, :])
+    np.minimum(delta, 360 - delta, out=delta)
+    return zip(start[source_sweep] + delta.argmin(axis=0), range(start[target_sweep], end[target_sweep] + 1))
 
 
 def _validate_max_read_bytes(max_bytes=None):
@@ -24,28 +46,33 @@ def _raise_truncated(context, expected=None, actual=None):
         raise ValueError("%s is truncated or malformed." % context)
     raise ValueError("%s is truncated or malformed: expected %s bytes, got %s." % (context, expected, actual))
 
+
+@lru_cache(maxsize=64)
+def _binary_layout(structure):
+    """Compile fixed headers once instead of rebuilding them for each ray."""
+    names, formats = zip(*structure)
+    return names, struct.Struct("<" + "".join(formats))
+
+
 def _structure_size(structure):
-    """Return the byte size of a parsed binary structure."""
-    return struct.calcsize('<' + ''.join([i[1] for i in structure]))
+    return _binary_layout(tuple(structure))[1].size
+
 
 def _unpack_from_buf(buf, pos, structure):
-    '''unpack a structure from buf'''
-    size = _structure_size(structure)
+    """Unpack a header at the given byte offset without copying the buffer."""
+    names, layout = _binary_layout(tuple(structure))
     if pos < 0:
         raise ValueError("Buffer offset must be non-negative.")
-    if len(buf) < pos + size:
-        _raise_truncated("Binary structure", expected=size, actual=max(len(buf) - pos, 0))
-    return _unpack_structure(buf[pos:pos + size], structure), size
+    if len(buf) < pos + layout.size:
+        _raise_truncated("Binary structure", expected=layout.size, actual=max(len(buf) - pos, 0))
+    return dict(zip(names, layout.unpack_from(buf, pos))), layout.size
+
 
 def _unpack_structure(string, structure):
-    '''unpack a structure from a string'''
-    '''unpack a structure from a string'''
-    fmt = '<' + ''.join([i[1] for i in structure])
-    expected = struct.calcsize(fmt)
+    expected = _structure_size(structure)
     if len(string) != expected:
         _raise_truncated("Binary structure", expected=expected, actual=len(string))
-    lst = struct.unpack(fmt, string)
-    return dict(zip([i[0] for i in structure], lst))
+    return _unpack_from_buf(string, 0, structure)[0]
 
 
 class _ArchiveMemberFile:
@@ -213,28 +240,31 @@ def _source_basename(filename):
     return os.path.basename(os.fsdecode(source))
 
 
+def _station_id(filename):
+    """Prefer an explicit site code to date prefixes in archive filenames."""
+    name = _source_basename(filename)
+    match = re.search(r"Z([0-9]{4})(?![0-9])", name, re.IGNORECASE)
+    if match is None:
+        match = re.search(r"(?<![0-9])([0-9]{4})(?![0-9])", name)
+    return int(match[1]) if match else None
+
+
 def get_radar_info(filename):
     """
     Look up radar site metadata from the station identifier embedded in the filename.
     :param filename:
     :return:(lat(deg), lon(deg), elev(m), frequency(GHZ))
     """
-    name = _source_basename(filename)
-    try:
-        station_id = [int(name[idx:idx+4]) for idx in range(len(name)-4) if name[idx:idx+4].isdigit()][0]
-    except Exception:
-        station_id = 9250
+    station_id = _station_id(filename)
     if station_id not in radar_info.index:
         station_id = 9250
     return radar_info.loc[station_id, "Latitude"], radar_info.loc[station_id, "Longitude"],\
            radar_info.loc[station_id, "Elevation"], radar_info.loc[station_id, "Frequency"]
 
 def get_radar_sitename(filename):
-    name = _source_basename(filename)
-    station_ids = [int(name[idx:idx + 4]) for idx in range(len(name) - 4) if name[idx:idx + 4].isdigit()]
-    if not station_ids:
+    station_id = _station_id(filename)
+    if station_id is None:
         return "Unknown"
-    station_id = station_ids[0]
     if station_id not in radar_info.index:
         station_id = 9250
     return radar_info.loc[station_id, "Name"]
@@ -245,11 +275,9 @@ def _get_radar_type(filename):
     :param filename:
     :return:
     """
-    name = _source_basename(filename)
-    station_ids = [int(name[idx:idx + 4]) for idx in range(len(name) - 4) if name[idx:idx + 4].isdigit()]
-    if not station_ids:
+    station_id = _station_id(filename)
+    if station_id is None:
         return None
-    station_id = station_ids[0]
     if station_id not in radar_info.index:
         return None
     Datatype = radar_info.loc[station_id, "Datatype"]

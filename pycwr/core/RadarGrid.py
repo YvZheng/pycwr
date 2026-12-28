@@ -8,6 +8,36 @@ from .transforms import (
 )
 
 
+def _check_grid(x, y):
+    if np.ndim(x) != 2 or np.shape(x) != np.shape(y):
+        raise ValueError("GridX and GridY must have the same two-dimensional shape.")
+
+
+def _check_sweep(azimuth, ranges, values):
+    if (np.ndim(azimuth) != 1 or np.ndim(ranges) != 1 or
+            np.shape(values) != (len(azimuth), len(ranges))):
+        raise ValueError("Sweep data must match the azimuth and range dimensions.")
+
+
+def _check_volume(azimuths, ranges, elevations, values):
+    if not (len(azimuths) == len(ranges) == len(elevations) == len(values)):
+        raise ValueError("Volume arrays must have the same sweep count.")
+    for azimuth, gates, field in zip(azimuths, ranges, values):
+        _check_sweep(azimuth, gates, field)
+
+
+def _composite(gridder, azimuths, ranges, elevations, values, height, x, y, fillvalue, radius):
+    """Reduce one plane at a time, keeping memory independent of sweep count."""
+    _check_grid(x, y)
+    _check_volume(azimuths, ranges, elevations, values)
+    result = np.full(np.shape(x), np.nan, dtype=np.float64)
+    for az, gates, el, data in zip(azimuths, ranges, elevations, values):
+        plane = gridder(az, gates, el, data, height, x, y, fillvalue, radius)
+        np.fmax(result, plane, out=result, where=plane != fillvalue)
+    result[np.isnan(result)] = fillvalue
+    return result
+
+
 def _search_right_1d(values, target):
     return int(np.searchsorted(values, target, side="right"))
 
@@ -176,7 +206,9 @@ def ppi_to_grid(azimuth, ranges, elevation, mat_ppi, radar_height, GridX, GridY,
     GridY = np.asarray(GridY, dtype=np.float64)
     azimuth = np.asarray(azimuth, dtype=np.float64)
     ranges = np.asarray(ranges, dtype=np.float64)
-    mat_ppi = np.asarray(mat_ppi, dtype=np.float64)
+    mat_ppi = np.ma.asarray(mat_ppi, dtype=np.float64).filled(fillvalue)
+    _check_grid(GridX, GridY)
+    _check_sweep(azimuth, ranges, mat_ppi)
 
     GridValue = np.full_like(GridX, fillvalue, dtype=np.float64)
     if azimuth.size < 2 or ranges.size < 2:
@@ -211,24 +243,8 @@ def get_CR_xy(vol_azimuth, vol_range, fix_elevation, vol_value, radar_height, Gr
     计算组合反射率，利用雷达体扫的数据
     """
     fix_elevation = np.asarray(fix_elevation, dtype=np.float64)
-    Nx, Ny = GridX.shape
-    GridValue = np.zeros([fix_elevation.shape[0], Nx, Ny], dtype=np.float64)
-    for ie in range(fix_elevation.shape[0]):
-        GridValue[ie] = ppi_to_grid(
-            vol_azimuth[ie],
-            vol_range[ie],
-            fix_elevation[ie],
-            vol_value[ie],
-            radar_height,
-            GridX,
-            GridY,
-            fillvalue,
-            effective_earth_radius=effective_earth_radius,
-        )
-    GridValue = np.where(GridValue == fillvalue, np.nan, GridValue)
-    valid_mask = ~np.isnan(GridValue)
-    reduced = np.max(np.where(valid_mask, GridValue, -np.inf), axis=0)
-    return np.where(valid_mask.any(axis=0), reduced, fillvalue)
+    return _composite(ppi_to_grid, vol_azimuth, vol_range, fix_elevation, vol_value,
+                      radar_height, GridX, GridY, fillvalue, effective_earth_radius)
 
 
 def get_CAPPI_xy(vol_azimuth, vol_range, fix_elevation, vol_value, radar_height, GridX, GridY, level_height,
@@ -239,6 +255,10 @@ def get_CAPPI_xy(vol_azimuth, vol_range, fix_elevation, vol_value, radar_height,
     fix_elevation = np.asarray(fix_elevation, dtype=np.float64)
     GridX = np.asarray(GridX, dtype=np.float64)
     GridY = np.asarray(GridY, dtype=np.float64)
+    _check_grid(GridX, GridY)
+    _check_volume(vol_azimuth, vol_range, fix_elevation, vol_value)
+    vol_value = [np.ma.asarray(v, dtype=np.float64).filled(fillvalue)
+                 if np.ma.isMaskedArray(v) else v for v in vol_value]
     GridValue = np.full_like(GridX, fillvalue, dtype=np.float64)
     if fix_elevation.size == 0:
         return GridValue
@@ -379,8 +399,9 @@ def get_mosaic_CAPPI_3d(
     GridY = np.asarray(GridY, dtype=np.float64)
     level_heights = np.asarray(level_heights, dtype=np.float64)
 
+    _check_grid(GridX, GridY)
     nradar = radar_height.size
-    if not (len(vol_azimuth) == len(vol_range) == len(fix_elevation) == len(vol_value) == nradar):
+    if not (len(vol_azimuth) == len(vol_range) == len(fix_elevation) == len(vol_value) == len(radar_x) == len(radar_y) == nradar):
         raise ValueError("Radar volume lists and radar position arrays must have the same length.")
     if effective_earth_radius is None or np.isscalar(effective_earth_radius):
         effective_earth_radius = [effective_earth_radius] * nradar

@@ -28,3 +28,7 @@ docs/web_viewer_quickstart.md
 scripts/bench_geometry.py
 scripts/build_dist.py
 scripts/transform2cfradial.py
+
+# Local-only acceptance artifacts
+.local-mac/
+mac-results-*/

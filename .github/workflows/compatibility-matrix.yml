@@ -2,12 +2,18 @@ name: compatibility-matrix
 
 on:
   workflow_dispatch:
+    inputs:
+      cross_check:
+        type: boolean
+        default: false
+        description: Check the Apple silicon binary format using an Intel host
 
 permissions:
   contents: read
 
 jobs:
   build-install-test:
+    if: inputs.cross_check == false
     name: ${{ matrix.os }} / CPython ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -109,6 +115,7 @@ jobs:
         working-directory: ${{ runner.temp }}
 
   build-wheels:
+    if: inputs.cross_check == false
     name: Wheels / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -130,3 +137,55 @@ jobs:
           name: release-wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
           if-no-files-found: error
+
+  cross-check:
+    if: inputs.cross_check
+    runs-on: macos-26-intel
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Cross-compile only, without a release or runtime claim
+        uses: pypa/cibuildwheel@v4.2.1
+        env:
+          CIBW_ARCHS_MACOS: arm64
+          CIBW_TEST_SKIP: "*-macosx_arm64"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify six Mach-O ARM64 extensions
+        run: |
+          python -m pip install twine packaging
+          python -m twine check wheelhouse/*.whl
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          from packaging.utils import parse_wheel_filename
+          import subprocess
+          found = []
+          for path in sorted(Path("wheelhouse").glob("*.whl")):
+              project, version, _, tags = parse_wheel_filename(path.name)
+              assert project == 'pycwr' and str(version) == '1.0.10'
+              tag, = tags
+              assert tag.platform.endswith("_arm64") and tag.interpreter == tag.abi
+              with ZipFile(path) as z:
+                  ext, = [p for p in z.namelist() if p.startswith("pycwr/core/RadarGridC.") and p.endswith(".so")]
+                  so = z.extract(ext, "check")
+                  arch = subprocess.check_output(["lipo", "-archs", so], text=True).strip()
+                  assert arch == 'arm64', arch
+                  found.append(tag.interpreter)
+                  print(path.name, arch)
+          assert sorted(found) == sorted(['cp39','cp310','cp311','cp312','cp313','cp314'])
+          PY
+      - name: Check consistency with the five other native build outputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for item in sdist wheels-ubuntu-24.04 wheels-ubuntu-24.04-arm wheels-windows-2025 wheels-windows-11-arm wheels-macos-26-intel; do
+            gh run download 52212226641 -n "release-$item" -D wheelhouse
+          done
+          python -m twine check wheelhouse/*
+          python scripts/verify_release.py wheelhouse 1.0.10

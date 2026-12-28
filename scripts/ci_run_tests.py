@@ -35,7 +35,7 @@ def main():
     else:
         suite = unittest.defaultTestLoader.discover(str(tests), pattern="test_*.py")
     count = suite.countTestCases()
-    minimum = 115 if args.core else 321
+    minimum = 116 if args.core else 322
     if count < minimum:
         raise RuntimeError(f"Incomplete discovery: expected at least {minimum} tests, found {count}")
     print(f"Discovered {count} tests against {module_path}", flush=True)

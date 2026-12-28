@@ -7,6 +7,22 @@ import numpy as np
 
 
 class RadarGridConsistencyTests(unittest.TestCase):
+    def test_immutable_range_and_radar_inputs(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        az = np.array([0., 90., 180., 270.])
+        gates = np.array([500., 1500.])
+        field = np.full((4, 2), 15.)
+        elevation = np.array([0.])
+        x = np.array([[0.]])
+        y = np.array([[1000.]])
+        for a in (az, gates, field, elevation, x, y):
+            a.setflags(write=False)
+        args = ([az], [gates], elevation, [field], 0., x, y)
+        for backend in (RadarGrid, RadarGridC):
+            np.testing.assert_allclose(backend.get_CR_xy(*args, -999.), [[15.]])
+            np.testing.assert_allclose(backend.get_CAPPI_xy(*args, 0., -999.), [[15.]])
+
     def test_load_radargrid_backend_falls_back_on_numpy_abi_warning(self):
         from pycwr import core
 

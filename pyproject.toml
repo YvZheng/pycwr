@@ -8,8 +8,8 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 [tool.cibuildwheel]
-build = "cp39-* cp310-* cp311-* cp312-*"
-skip = "*-musllinux_* *-win32 *-manylinux_i686"
+build = "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
+skip = "*-musllinux_* *-win32 *-manylinux_i686 cp39-win_arm64 cp310-win_arm64"
 test-extras = ["full"]
 test-requires = ["PyYAML"]
 test-command = [
@@ -18,8 +18,22 @@ test-command = [
 ]
 
 [tool.cibuildwheel.linux]
-archs = ["x86_64"]
+archs = ["native"]
 manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.macos]
+archs = ["native"]
 
 [tool.cibuildwheel.windows]
-archs = ["AMD64"]
+archs = ["native"]
+
+# Upstream arm_pyart does not supply Linux or Windows ARM64 wheels.
+[[tool.cibuildwheel.overrides]]
+select = "*-manylinux_aarch64 *-win_arm64"
+test-extras = []
+test-requires = []
+test-command = [
+    "python {project}/scripts/ci_import_smoke.py --repo-root {project} --require-compiled",
+    "python {project}/scripts/ci_run_tests.py --repo-root {project} --core",
+]

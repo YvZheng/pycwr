@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path
 import sys
+import time
 import urllib.request
 
 
@@ -22,10 +23,25 @@ def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
     for source, checksum in SAMPLES:
         path = directory / Path(source).name
-        with urllib.request.urlopen("https://raw.githubusercontent.com/" + source, timeout=60) as response:
-            payload = response.read(10 * 1024 * 1024)
-        if hashlib.sha256(payload).hexdigest() != checksum:
-            raise ValueError(f"Unexpected content for {path.name}")
+        owner, repo, rev, filename = source.split("/", 3)
+        urls = (
+            f"https://raw.githubusercontent.com/{source}",
+            f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}?ref={rev}",
+        )
+        for attempt in range(4):
+            url = urls[attempt % len(urls)]
+            request = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw+json"})
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    payload = response.read(10 * 1024 * 1024)
+                if hashlib.sha256(payload).hexdigest() != checksum:
+                    raise ValueError(f"Unexpected content for {path.name}")
+                break
+            except (OSError, ValueError) as exc:
+                if attempt == 3:
+                    print(f"::error::Could not fetch {path.name} - {exc}")
+                    raise
+                time.sleep(2 ** attempt)
         path.write_bytes(payload)
         print(f"Verified {path.name}")
 

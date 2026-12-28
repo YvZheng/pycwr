@@ -39,7 +39,7 @@ cdef inline double _azimuth_from_xy(double x, double y) noexcept nogil:
     return az * RAD2DEG
 
 
-cdef inline int _search_right_1d(cnp.float64_t[:] values, double target) noexcept nogil:
+cdef inline int _search_right_1d(const cnp.float64_t[:] values, double target) noexcept nogil:
     cdef Py_ssize_t lo = 0
     cdef Py_ssize_t hi = values.shape[0]
     cdef Py_ssize_t mid
@@ -254,9 +254,9 @@ cdef inline double _interp_linear(
 
 
 cdef inline double _interp_sweep_sample(
-    cnp.float64_t[:] azimuth_view,
-    cnp.float64_t[:] range_view,
-    cnp.float64_t[:, :] value_view,
+    const cnp.float64_t[:] azimuth_view,
+    const cnp.float64_t[:] range_view,
+    const cnp.float64_t[:, :] value_view,
     double az,
     double r,
     double fillvalue,
@@ -326,11 +326,11 @@ def ppi_to_grid(cnp.ndarray[cnp.float64_t, ndim=1] azimuth, cnp.ndarray[cnp.floa
     cdef int Nx = GridX.shape[0]
     cdef int Ny = GridY.shape[1]
     cdef cnp.ndarray[cnp.float64_t, ndim=2] GridValue = np.empty((Nx, Ny), dtype=np.float64)
-    cdef cnp.float64_t[:] azimuth_view = azimuth
-    cdef cnp.float64_t[:] range_view = ranges
-    cdef cnp.float64_t[:, :] mat_view = mat_ppi
-    cdef cnp.float64_t[:, :] grid_x_view = GridX
-    cdef cnp.float64_t[:, :] grid_y_view = GridY
+    cdef const cnp.float64_t[:] azimuth_view = azimuth
+    cdef const cnp.float64_t[:] range_view = ranges
+    cdef const cnp.float64_t[:, :] mat_view = mat_ppi
+    cdef const cnp.float64_t[:, :] grid_x_view = GridX
+    cdef const cnp.float64_t[:, :] grid_y_view = GridY
     cdef cnp.float64_t[:, :] grid_value_view = GridValue
     cdef double az = 0.0
     cdef double r = 0.0
@@ -383,16 +383,16 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
     cdef int Nx = GridX.shape[0]
     cdef int Ny = GridX.shape[1]
     cdef cnp.ndarray[cnp.float64_t, ndim=2] GridValue = np.full((Nx, Ny), fillvalue, dtype=np.float64)
-    cdef cnp.float64_t[:] elevation_view = fix_elevation
-    cdef cnp.float64_t[:, :] grid_x_view = GridX
-    cdef cnp.float64_t[:, :] grid_y_view = GridY
+    cdef const cnp.float64_t[:] elevation_view = fix_elevation
+    cdef const cnp.float64_t[:, :] grid_x_view = GridX
+    cdef const cnp.float64_t[:, :] grid_y_view = GridY
     cdef cnp.float64_t[:, :] grid_value_view = GridValue
-    cdef cnp.float64_t[:] azimuth_0
-    cdef cnp.float64_t[:] azimuth_1
-    cdef cnp.float64_t[:] range_0_view
-    cdef cnp.float64_t[:] range_1_view
-    cdef cnp.float64_t[:, :] value_0
-    cdef cnp.float64_t[:, :] value_1
+    cdef const cnp.float64_t[:] azimuth_0
+    cdef const cnp.float64_t[:] azimuth_1
+    cdef const cnp.float64_t[:] range_0_view
+    cdef const cnp.float64_t[:] range_1_view
+    cdef const cnp.float64_t[:, :] value_0
+    cdef const cnp.float64_t[:, :] value_1
     cdef int ix, iy, ie, lower_index, upper_index
     cdef double az = 0.0
     cdef double el = 0.0
@@ -550,6 +550,7 @@ def get_mosaic_CAPPI_3d(
     输入雷达位置使用统一投影坐标系下的 x/y 偏移，单位为米。
     返回数组 shape 为 (nz, nx, ny)。
     """
+    _check_grid(GridX, GridY)
     cdef int nradar = radar_height.shape[0]
     cdef int nlevel = level_heights.shape[0]
     cdef int Nx = GridX.shape[0]
@@ -558,12 +559,12 @@ def get_mosaic_CAPPI_3d(
     cdef cnp.ndarray[cnp.float64_t, ndim=3] RadarValue
     cdef cnp.ndarray[cnp.float64_t, ndim=2] LocalX = np.empty((Nx, Ny), dtype=np.float64)
     cdef cnp.ndarray[cnp.float64_t, ndim=2] LocalY = np.empty((Nx, Ny), dtype=np.float64)
-    cdef cnp.float64_t[:, :] grid_x_view = GridX
-    cdef cnp.float64_t[:, :] grid_y_view = GridY
+    cdef const cnp.float64_t[:, :] grid_x_view = GridX
+    cdef const cnp.float64_t[:, :] grid_y_view = GridY
     cdef cnp.float64_t[:, :] local_x_view = LocalX
     cdef cnp.float64_t[:, :] local_y_view = LocalY
     cdef cnp.float64_t[:, :, :] grid_value_view = GridValue
-    cdef cnp.float64_t[:, :, :] radar_value_view
+    cdef const cnp.float64_t[:, :, :] radar_value_view
     cdef object radar_radius = effective_earth_radius
     cdef int iradar, ilevel, ix, iy
     if not (len(vol_azimuth) == len(vol_range) == len(fix_elevation) == len(vol_value) == len(radar_x) == len(radar_y) == nradar):

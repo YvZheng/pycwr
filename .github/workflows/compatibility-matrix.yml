@@ -148,6 +148,13 @@ jobs:
           cd dist
           sha256sum -c SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          rows = Path("SHA256SUMS").read_text().splitlines()
+          for i in range(0, len(rows), 8):
+              print("::notice::Candidate checksums " + json.dumps(rows[i:i+8]))
+          PY
       - uses: actions/upload-artifact@v5
         with:
           name: existing-native-checksums

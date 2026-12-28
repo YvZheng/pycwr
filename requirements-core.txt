@@ -1,5 +1,6 @@
 numpy
-pandas<3
+pandas<3; sys_platform != 'win32' or platform_machine != 'ARM64'
+pandas>=3,<4; sys_platform == 'win32' and platform_machine == 'ARM64'
 pyproj
 scipy
 xarray

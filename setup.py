@@ -16,7 +16,8 @@ LICENSE = "PolyForm-Noncommercial-1.0.0"
 PYTHON_REQUIRES = ">=3.9"
 INSTALL_REQUIRES = [
     "numpy",
-    "pandas<3",
+    "pandas<3; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "pandas>=3,<4; sys_platform == 'win32' and platform_machine == 'ARM64'",
     "pyproj",
     "scipy",
     "xarray",
@@ -45,6 +46,8 @@ CLASSIFIERS = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Operating System :: OS Independent",
@@ -56,38 +59,29 @@ def _build_extensions():
 
     include_dirs = [numpy.get_include()]
     c_source = RADAR_GRID_BASE.with_suffix(".c")
-    c_module_source = RADAR_GRID_MODULE_BASE.with_suffix(".c")
-    if c_source.exists():
-        extension = Extension(
-            "pycwr.core.RadarGridC",
-            [str(c_module_source)],
-            include_dirs=include_dirs,
-        )
-        return [extension], include_dirs
-
     pyx_source = RADAR_GRID_BASE.with_suffix(".pyx")
-    pyx_module_source = RADAR_GRID_MODULE_BASE.with_suffix(".pyx")
-    if not pyx_source.exists():
-        raise RuntimeError(
-            "Missing extension sources: expected pycwr/core/RadarGridC.c or "
-            "pycwr/core/RadarGridC.pyx."
-        )
-
     try:
         from Cython.Build import cythonize
-    except ImportError as exc:
-        raise RuntimeError(
-            "Missing generated extension source: pycwr/core/RadarGridC.c. "
-            "Install Cython or regenerate the C source from pycwr/core/RadarGridC.pyx "
-            "before building a distribution."
-        ) from exc
+    except ImportError:
+        cythonize = None
 
+    # Cython embeds NumPy declarations that may differ between build targets.
+    if pyx_source.exists() and cythonize is not None:
+        extension = Extension(
+            "pycwr.core.RadarGridC",
+            [str(RADAR_GRID_MODULE_BASE.with_suffix(".pyx"))],
+            include_dirs=include_dirs,
+        )
+        return cythonize([extension], force=True, compiler_directives={"language_level": "3"}), include_dirs
+
+    if not c_source.exists() or (
+        pyx_source.exists() and c_source.stat().st_mtime_ns < pyx_source.stat().st_mtime_ns
+    ):
+        raise RuntimeError("Install Cython to regenerate pycwr/core/RadarGridC.c from RadarGridC.pyx.")
     extension = Extension(
-        "pycwr.core.RadarGridC",
-        [str(pyx_module_source)],
-        include_dirs=include_dirs,
+        "pycwr.core.RadarGridC", [str(RADAR_GRID_MODULE_BASE.with_suffix(".c"))], include_dirs=include_dirs
     )
-    return cythonize([extension], compiler_directives={"language_level": "3"}), include_dirs
+    return [extension], include_dirs
 
 
 EXT_MODULES, INCLUDE_DIRS = _build_extensions()

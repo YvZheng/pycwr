@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -28,16 +29,21 @@ def main():
         suite = unittest.defaultTestLoader.loadTestsFromNames([
             "test_public_io_contracts", "test_public_science_contracts", "test_public_interop_contracts",
             "test_regression_grid", "test_regression_geometry", "test_regression_science",
-            "test_regression_security.ReaderSecurityTests",
+            "test_regression_security.ReaderSecurityTests", "test_reader_alignment", "test_real_volumes",
+            "test_interop_roundtrip",
         ])
     else:
         suite = unittest.defaultTestLoader.discover(str(tests), pattern="test_*.py")
     count = suite.countTestCases()
-    minimum = 60 if args.core else 293
+    minimum = 115 if args.core else 321
     if count < minimum:
         raise RuntimeError(f"Incomplete discovery: expected at least {minimum} tests, found {count}")
     print(f"Discovered {count} tests against {module_path}", flush=True)
     result = unittest.TextTestRunner(verbosity=1).run(suite)
+    if os.getenv("GITHUB_ACTIONS"):
+        for case, trace in result.errors + result.failures:
+            detail = trace.strip().splitlines()[-1].replace("%", "%25")
+            print(f"::error::{case.id()} - {detail}")
     return 0 if result.wasSuccessful() else 1
 
 

@@ -1,7 +1,7 @@
-"""Fetch the three pinned, publicly archived CINRAD volumes for CI."""
+"""Fetch pinned CINRAD volumes for CI and optional performance tests."""
+import argparse
 import hashlib
 from pathlib import Path
-import sys
 import time
 import urllib.request
 
@@ -19,9 +19,23 @@ SAMPLES = (
 )
 
 
-def main(directory):
+BENCHMARK_SAMPLES = (
+    ("expertyang/read_cinrad/4d4e61ddeef2ed665db2502383b7d7cdca89b2fe/dat/"
+     "Z_RADR_I_Z9411_20180806170200_O_DOR_SA_CAP.bin",
+     "8641a29ac4fff4ba2cc9e68d99280cc4f6a03a360437d51073e1e86f0602d35f"),
+    ("bugsuse/mradar/381c2e8ef3a7f4f2fd5c6488e62923f94f63c960/data/"
+     "Z_RADR_I_Z9515_20160623063100_O_DOR_SA_CAP.bin",
+     "ee09ce38fa887e24f04a091a04c7eb6806f01ff560f2b3853450a0bc42ce2127"),
+    ("lihb2025/QPE_GUI/0ff3c2eec15cc9cbae50ee28238274274c5f0b1e/resources/"
+     "R_RADR_I_ZA702_20230703130657_O_DOR_YLD4-D_CAP_FMT.bin.bz2",
+     "4db23c7043270925caf16db6da41d458253383635c62eaaa6a84103464a2cc5c"),
+)
+
+
+def main(directory, benchmark=False):
     directory.mkdir(parents=True, exist_ok=True)
-    for source, checksum in SAMPLES:
+    samples = SAMPLES + BENCHMARK_SAMPLES if benchmark else SAMPLES
+    for source, checksum in samples:
         path = directory / Path(source).name
         owner, repo, rev, filename = source.split("/", 3)
         urls = (
@@ -47,4 +61,8 @@ def main(directory):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--benchmark", action="store_true", help="also fetch three extra volumes")
+    args = parser.parse_args()
+    main(args.directory, args.benchmark)

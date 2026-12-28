@@ -114,6 +114,16 @@ print(radar.available_fields())
 print(radar.sweep_summary()[0])
 ```
 
+SAB files lack site coordinates. Keep the station ID (e.g. `Z9200`) in the filename.
+If the ID is missing or unknown, observations remain readable. The site name is
+`Unknown`, and frequency and unspecified site values are `NaN`. The reader warns
+if the location is incomplete. Before plotting, compositing or exporting, read
+again with the actual longitude, latitude (degrees) and altitude (metres).
+
+```python
+radar = read_auto(path, station_lon=lon_deg, station_lat=lat_deg, station_alt=alt_m)
+```
+
 Get one field from one sweep:
 
 ```python
@@ -530,6 +540,17 @@ For reproducible validation, compare a serial run and a parallel run on the
 same case and confirm that `u`, `v`, and `quality_flag` match.
 
 ### Export and interop
+
+The 1.1.0 development branch writes PPI volumes as WSR-98D base data.
+Use a `.bz2` suffix or pass `compression="bz2"`. Bzip2 accepts
+`compresslevel` from 1 to 9 (default 9). Existing files are protected by
+default. For an unlisted SAB site, supply the actual `site_code` and
+`frequency` in GHz in addition to the coordinates used when reading.
+
+```python
+radar.to_wsr98d("volume.bin")
+radar.to_wsr98d("volume.bin.bz2", compresslevel=5)
+```
 
 Common export helpers:
 

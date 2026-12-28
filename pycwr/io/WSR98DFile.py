@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import bz2
 import datetime
 import os
 import struct
@@ -12,6 +13,7 @@ from .util import (
     _prepare_for_read,
     _read_all,
     _read_exact,
+    _require_site_coordinates,
     _unpack_from_buf,
     _validate_count,
     julian2date_SEC,
@@ -114,7 +116,7 @@ def _epoch_parts(dt):
 
 def _normalize_ascii_bytes(value, length, fallback):
     text = (str(value).strip() if value is not None else "") or fallback
-    return text[:length].ljust(length).encode("ascii", "ignore")
+    return text.encode("ascii", "ignore")[:length]
 
 
 def _available_wsr98d_fields(prd, field_names=None, strict=True):
@@ -123,7 +125,9 @@ def _available_wsr98d_fields(prd, field_names=None, strict=True):
         selected = [name for name in WSR98D_WRITE_FIELD_SPECS if name in available]
     else:
         selected = []
-        for name in field_names:
+        if isinstance(field_names, str):
+            field_names = [field_names]
+        for name in dict.fromkeys(field_names):
             if name not in WSR98D_WRITE_FIELD_SPECS:
                 if strict:
                     raise ValueError("Field %s is not supported by WSR98D export." % name)
@@ -195,7 +199,7 @@ def _encode_quantized(values, scale, offset, bin_length, missing_code=3):
     # Match the quantization used to choose the volume offset, including ties.
     codes = np.rint(np.asarray(values, dtype=np.float64) * float(scale)) + float(offset)
     codes[~np.isfinite(values)] = missing_code
-    codes = np.clip(codes.astype(np.int64), 0, max_code)
+    np.clip(codes, 0, max_code, out=codes)
     if bin_length == 1:
         return codes.astype(np.uint8).tobytes()
     if bin_length == 2:
@@ -753,7 +757,11 @@ class WSR98D2NRadar(object):
 
     def to_prd(self, effective_earth_radius=None):
         """Build an ``NRadar.PRD`` object from the decoded WSR-98D volume."""
-        return PRD(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
+        return PRD(**self._prd_kwargs(effective_earth_radius))
+
+    def _prd_kwargs(self, effective_earth_radius):
+        """Detach PRD inputs so one-shot readers can release raw rays before projection."""
+        return dict(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
                           range=self.range, azimuth=self.azimuth, elevation=self.elevation, latitude=self.latitude, \
                           longitude=self.longitude, altitude=self.altitude,
                           sweep_start_ray_index=self.sweep_start_ray_index, \
@@ -763,7 +771,17 @@ class WSR98D2NRadar(object):
                           nrays=self.nrays, nsweeps=self.nsweeps, sitename = self.sitename,
                           pyart_radar=None, effective_earth_radius=effective_earth_radius,
                           extended_fields=self.extended_fields,
-                          metadata={"original_container": "WSR98D", "radar_name": "WSR98D"})
+                          metadata={
+                              "original_container": "WSR98D",
+                              "radar_name": "WSR98D",
+                              "site_code": self.header["SiteConfig"]["SiteCode"].decode("ascii", "ignore").strip("\x00 "),
+                              "task_name": self.header["TaskConfig"]["TaskName"].decode("ascii", "ignore").strip("\x00 "),
+                              "polarization_type": self.header["TaskConfig"]["PolarizationType"],
+                              "pulse_width_ns": self.header["TaskConfig"]["PulseWidth"],
+                              "rda_version": self.header["SiteConfig"]["RDAVersion"],
+                              "radar_type": self.header["SiteConfig"]["RadarType"],
+                              "ground_height": self.header["SiteConfig"]["Ground"],
+                          })
 
     def ToPRD(self, effective_earth_radius=None):
         """Backward-compatible alias for ``to_prd``."""
@@ -818,29 +836,52 @@ def write_wsr98d(
     site_name=None,
     task_name=None,
     frequency=None,
-    rda_version=722951,
-    radar_type=1,
+    rda_version=None,
+    radar_type=None,
+    *,
+    compression=None,
+    compresslevel=9,
 ):
-    """Write a PRD volume to standard WSR-98D base-data format."""
+    """Write WSR-98D, using bzip2 for .bz2 paths or compression="bz2".
+
+    compresslevel is the bzip2 block size setting (1 to 9). Other paths
+    remain uncompressed by default. Both outputs contain the same records.
+    """
+    if compression not in (None, "bz2"):
+        raise ValueError("compression must be None or 'bz2'.")
+    compressed = compression == "bz2" or os.fsdecode(filename).lower().endswith(".bz2")
+    if compressed and (not isinstance(compresslevel, int) or not 1 <= compresslevel <= 9):
+        raise ValueError("compresslevel must be an integer from 1 to 9.")
     _ensure_ppi_prd_volume(prd)
+    _require_site_coordinates(prd)
     path = _ensure_output_path(filename, overwrite=overwrite)
     selected_fields = _available_wsr98d_fields(prd, field_names=field_names, strict=strict)
-    field_specs = {}
-    for field_name in selected_fields:
-        bounds = []
-        for sweep in range(int(prd.nsweeps)):
-            if field_name not in prd.available_fields(sweep=sweep, range_mode=None):
+    # Resolve each field once per sweep, including native reflectivity ranges.
+    sweep_fields = []
+    bounds = {name: [] for name in selected_fields}
+    for sweep in range(int(prd.nsweeps)):
+        available = set(prd.available_fields(sweep=sweep, range_mode=None))
+        fields = {}
+        for name in selected_fields:
+            if name not in available:
                 continue
-            values = np.asarray(prd.get_sweep_field(sweep, field_name, range_mode=None).values)
+            values = np.asarray(prd.get_sweep_field(sweep, name, range_mode=None).values)
+            fields[name] = values
             finite = values[np.isfinite(values)]
             if finite.size:
-                bounds.extend((float(finite.min()), float(finite.max())))
-        field_specs[field_name] = _fit_wsr98d_encoding(bounds, WSR98D_WRITE_FIELD_SPECS[field_name])
+                bounds[name].extend((float(finite.min()), float(finite.max())))
+        if not fields:
+            raise ValueError(f"No selected WSR98D fields in sweep {sweep}.")
+        sweep_fields.append(fields)
+    field_specs = {name: _fit_wsr98d_encoding(limits, WSR98D_WRITE_FIELD_SPECS[name])
+                   for name, limits in bounds.items()}
 
     latitude = float(prd.scan_info["latitude"].values)
     longitude = float(prd.scan_info["longitude"].values)
     altitude = float(prd.scan_info["altitude"].values)
     frequency_ghz = float(frequency) if frequency is not None else float(prd.scan_info["frequency"].values)
+    if not np.isfinite(frequency_ghz) or frequency_ghz <= 0:
+        raise ValueError("Missing radar frequency. Supply frequency in GHz for WSR98D export.")
     beam_width = np.asarray(prd.scan_info["beam_width"].values, dtype=np.float64)
     fixed_angle = np.asarray(prd.scan_info["fixed_angle"].values, dtype=np.float64)
     rays_per_sweep = np.asarray(prd.scan_info["rays_per_sweep"].values, dtype=np.int32)
@@ -848,17 +889,16 @@ def write_wsr98d(
     unambiguous_range = np.asarray(prd.scan_info["unambiguous_range"].values, dtype=np.float64)
     start_time = _python_datetime(prd.scan_info["start_time"].values)
 
-    site_code_bytes = _normalize_ascii_bytes(site_code, 8, "Z0000")
+    metadata = getattr(prd, "metadata", {})
+    site_code_bytes = _normalize_ascii_bytes(site_code, 8, metadata.get("site_code") or "Z0000")
     site_name_bytes = _normalize_ascii_bytes(site_name, 32, getattr(prd, "sitename", "pycwr"))
-    task_name_bytes = _normalize_ascii_bytes(task_name, 32, "PYCWR")
+    task_name_bytes = _normalize_ascii_bytes(task_name, 32, metadata.get("task_name") or "PYCWR")
 
     fmt_generic_header = "<" + "".join(item[1] for item in dtype_98D.BaseDataHeader["GenericHeaderBlock"])
     fmt_site_configuration = "<" + "".join(item[1] for item in dtype_98D.BaseDataHeader["SiteConfigurationBlock"])
     fmt_task_configuration = "<" + "".join(item[1] for item in dtype_98D.BaseDataHeader["TaskConfigurationBlock"])
-    fmt_radial_header = "<" + "".join(item[1] for item in dtype_98D.RadialHeader())
-    fmt_moment_header = "<" + "".join(item[1] for item in dtype_98D.RadialData())
 
-    generic_header = struct.pack(fmt_generic_header, 1297371986, -1, -1, 1, -1, b"")
+    generic_header = struct.pack(fmt_generic_header, 1297371986, 2, 0, 1, 0, b"")
     site_configuration = struct.pack(
         fmt_site_configuration,
         site_code_bytes,
@@ -866,21 +906,21 @@ def write_wsr98d(
         latitude,
         longitude,
         int(round(altitude)),
-        int(round(altitude)),
+        int(metadata.get("ground_height", round(altitude))),
         frequency_ghz * 1000.0,
         float(np.nanmean(beam_width)) if beam_width.size else 1.0,
         float(np.nanmean(beam_width)) if beam_width.size else 1.0,
-        int(rda_version),
-        int(radar_type),
+        int(metadata.get("rda_version", 722951) if rda_version is None else rda_version),
+        int(metadata.get("radar_type", 1) if radar_type is None else radar_type),
         b"",
     )
     task_configuration = struct.pack(
         fmt_task_configuration,
         task_name_bytes,
         b"",
-        -1,
+        metadata.get("polarization_type", -1),
         0,
-        -1,
+        metadata.get("pulse_width_ns", -1),
         int((_python_datetime(start_time) - datetime.datetime(1970, 1, 1, tzinfo=start_time.tzinfo)).total_seconds()),
         int(prd.nsweeps),
         -1.0,
@@ -922,73 +962,70 @@ def write_wsr98d(
         cut_config["PhaseMode"][sweep] = 0
         cut_config["AtmosphericLoss"][sweep] = 0.0
         cut_config["NyquistSpeed"][sweep] = float(nyquist_velocity[sweep]) if nyquist_velocity.size > sweep else 0.0
-        cut_config["MomentsMask"][sweep] = 0
-        cut_config["MomentsSizeMask"][sweep] = 0
+        # Standard table 2-6 uses the data type itself as the bit index.
+        for name, values in sweep_fields[sweep].items():
+            spec = field_specs[name]
+            if values.ndim != 2 or values.shape[0] != rays_per_sweep[sweep]:
+                raise ValueError(f"Invalid WSR98D ray count for {name} in sweep {sweep}.")
+            bit = 1 << spec["data_type"]
+            cut_config["MomentsMask"][sweep] |= bit
+            if spec["bin_length"] == 2:
+                cut_config["MomentsSizeMask"][sweep] |= bit
 
-    with open(path, "wb") as handle:
+    stream = bz2.open(path, "wb", compresslevel=compresslevel) if compressed else open(path, "wb")
+    with stream as handle:
         handle.write(generic_header)
         handle.write(site_configuration)
         handle.write(task_configuration)
         handle.write(cut_config.tobytes())
 
         sequence_number = 1
-        for sweep in range(int(prd.nsweeps)):
-            sweep_dataset = prd.fields[sweep]
+        for sweep, fields in enumerate(sweep_fields):
+            dataset = prd.fields[sweep]
             rays = int(rays_per_sweep[sweep])
-            for iray in range(rays):
-                azimuth = float(sweep_dataset["azimuth"].values[iray])
-                elevation = float(sweep_dataset["elevation"].values[iray])
-                dt = _python_datetime(sweep_dataset["time"].values[iray])
-                seconds, microseconds = _epoch_parts(dt)
-                radial_state = 3 if (sweep == 0 and iray == 0) else 4 if (sweep == int(prd.nsweeps) - 1 and iray == rays - 1) else 0 if iray == 0 else 2 if iray == rays - 1 else 1
-
-                moment_headers = []
-                moment_payloads = []
-                for field_name in selected_fields:
-                    if field_name not in prd.available_fields(sweep=sweep, range_mode=None):
-                        continue
-                    field = prd.get_sweep_field(sweep, field_name, range_mode=None)
-                    values = np.asarray(field.values[iray], dtype=np.float32)
-                    spec = field_specs[field_name]
-                    data_bytes = _encode_quantized(
-                        values,
-                        spec["scale"],
-                        spec["offset"],
-                        spec["bin_length"],
-                    )
-                    moment_headers.append(
-                        struct.pack(
-                            fmt_moment_header,
-                            spec["data_type"],
-                            spec["scale"],
-                            spec["offset"],
-                            spec["bin_length"],
-                            0,
-                            len(data_bytes),
-                            b"",
-                        )
-                    )
-                    moment_payloads.append(data_bytes)
-
-                length_of_data = sum(len(header) + len(payload) for header, payload in zip(moment_headers, moment_payloads))
-                radial_header = struct.pack(
-                    fmt_radial_header,
-                    radial_state,
-                    0,
-                    sequence_number,
-                    iray + 1,
-                    sweep + 1,
-                    azimuth,
-                    elevation,
-                    seconds,
-                    microseconds,
-                    length_of_data,
-                    len(moment_headers),
-                    b"",
+            azimuths = dataset["azimuth"].values
+            elevations = dataset["elevation"].values
+            times = dataset["time"].values
+            moments = []
+            length_of_data = 0
+            for name, values in fields.items():
+                spec = field_specs[name]
+                width = values.shape[1] * spec["bin_length"]
+                header = _WSR98D_MOMENT_HEADER_STRUCT.pack(
+                    spec["data_type"], spec["scale"], spec["offset"], spec["bin_length"],
+                    0, width, b"",
                 )
-                handle.write(radial_header)
-                for header, payload in zip(moment_headers, moment_payloads):
-                    handle.write(header)
-                    handle.write(payload)
-                sequence_number += 1
+                moments.append((header, width, values, spec))
+                length_of_data += len(header) + width
+
+            # Bound temporary memory and avoid a compressor call for every gate array.
+            for first in range(0, rays, 64):
+                stop = min(first + 64, rays)
+                encoded = []
+                for header, width, values, spec in moments:
+                    data = _encode_quantized(
+                        np.asarray(values[first:stop], dtype=np.float32),
+                        spec["scale"], spec["offset"], spec["bin_length"],
+                    )
+                    encoded.append((header, width, memoryview(data)))
+                block = bytearray()
+                for iray in range(first, stop):
+                    seconds, microseconds = _epoch_parts(_python_datetime(times[iray]))
+                    if iray == 0:
+                        state = 3 if sweep == 0 else 0
+                    elif iray == rays - 1:
+                        state = 4 if sweep == len(sweep_fields) - 1 else 2
+                    else:
+                        state = 1
+                    block.extend(_WSR98D_RADIAL_HEADER_STRUCT.pack(
+                        state, 0, sequence_number, iray + 1, sweep + 1,
+                        azimuths[iray], elevations[iray], seconds, microseconds,
+                        length_of_data, len(encoded), b"",
+                    ))
+                    for header, width, payload in encoded:
+                        offset = (iray - first) * width
+                        block.extend(header)
+                        block.extend(payload[offset:offset + width])
+                    sequence_number += 1
+                handle.write(block)
     return path

@@ -870,20 +870,40 @@ def cartesian_to_geographic_aeqd(x, y, lon_0, lat_0, R=6370997.):
     sin_lat_0 = np.sin(lat_0_rad)
     cos_lat_0 = np.cos(lat_0_rad)
 
-    rho = np.hypot(x, y)
-    c = rho / R
-    sin_c = np.sin(c)
-    cos_c = np.cos(c)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        arcsin_arg = cos_c * sin_lat_0 + np.divide(y * sin_c * cos_lat_0, rho)
-    lat_rad = np.arcsin(np.clip(arcsin_arg, -1.0, 1.0))
-    lat_rad = np.where(rho == 0, lat_0_rad, lat_rad)
-    lat_deg = np.rad2deg(lat_rad)
+    def project(x, y):
+        rho = np.hypot(x, y)
+        c = rho / R
+        sin_c = np.sin(c)
+        cos_c = np.cos(c)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            arcsin_arg = cos_c * sin_lat_0 + np.divide(y * sin_c * cos_lat_0, rho)
+        lat_rad = np.arcsin(np.clip(arcsin_arg, -1.0, 1.0))
+        lat_rad = np.where(rho == 0, lat_0_rad, lat_rad)
+        lat_deg = np.rad2deg(lat_rad)
 
-    x1 = x * sin_c
-    x2 = rho * cos_lat_0 * cos_c - y * sin_lat_0 * sin_c
-    lon_rad = lon_0_rad + np.arctan2(x1, x2)
-    lon_deg = np.rad2deg(lon_rad)
-    lon_deg = ((lon_deg + 180.0) % 360.0) - 180.0
+        x1 = x * sin_c
+        x2 = rho * cos_lat_0 * cos_c - y * sin_lat_0 * sin_c
+        lon_rad = lon_0_rad + np.arctan2(x1, x2)
+        lon_deg = np.rad2deg(lon_rad)
+        shifted = lon_deg + 180.0
+        if np.any(shifted >= 360.0) or np.any(shifted < 0.0):
+            shifted = shifted % 360.0
+        lon_deg = shifted - 180.0
 
-    return lon_deg, lat_deg
+        return lon_deg, lat_deg
+
+    # Bound temporary arrays for full sweeps. Preserve the general broadcasting
+    # path for scalar points, coordinate vectors and variable projection origins.
+    if (x.ndim != 2 or x.shape != y.shape or x.size <= 32768
+            or np.ndim(lon_0) or np.ndim(lat_0) or np.ndim(R)):
+        return project(x, y)
+
+    rows = max(1, 16384 // x.shape[1])
+    for start in range(0, x.shape[0], rows):
+        block = slice(start, start + rows)
+        lon, lat = project(x[block], y[block])
+        if start == 0:
+            longitude = np.empty(x.shape, dtype=lon.dtype)
+            latitude = np.empty(x.shape, dtype=lat.dtype)
+        longitude[block], latitude[block] = lon, lat
+    return longitude, latitude

@@ -242,6 +242,16 @@ class GeometryRoundTripTests(unittest.TestCase):
             self.assertTrue(np.isclose(r_cy, r_py, rtol=1e-10, atol=1e-5))
             self.assertTrue(np.isclose(el_cy, el_py, rtol=1e-10, atol=1e-9))
 
+    def test_large_sweep_projection_matches_individual_rows(self):
+        from pycwr.core.transforms import cartesian_to_geographic_aeqd
+
+        x, y = np.meshgrid(np.linspace(-200000., 200000., 513), np.arange(-33., 34.))
+        for lon0 in (118., 179.9):
+            result = cartesian_to_geographic_aeqd(x, y, lon0, 30.)
+            expected = [cartesian_to_geographic_aeqd(a, b, lon0, 30.) for a, b in zip(x, y)]
+            for actual, rows in zip(result, zip(*expected)):
+                np.testing.assert_allclose(actual, rows, atol=1e-12, rtol=0)
+
     def test_geographic_aeqd_round_trip(self):
         from pycwr.core.transforms import (
             geographic_to_cartesian_aeqd,

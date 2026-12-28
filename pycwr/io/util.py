@@ -249,6 +249,18 @@ def _station_id(filename):
     return int(match[1]) if match else None
 
 
+class UnknownStationError(ValueError):
+    """The filename cannot be matched to the station table."""
+
+
+def _require_site_coordinates(prd):
+    """Reject incomplete site metadata before opening a geolocated output file."""
+    for name in ("latitude", "longitude", "altitude"):
+        if not np.isfinite(float(prd.scan_info[name].values)):
+            raise ValueError(f"Missing radar {name}. Read the file with station_lon, "
+                             "station_lat and station_alt before exporting.")
+
+
 def get_radar_info(filename):
     """
     Look up radar site metadata from the station identifier embedded in the filename.
@@ -257,16 +269,16 @@ def get_radar_info(filename):
     """
     station_id = _station_id(filename)
     if station_id not in radar_info.index:
-        station_id = 9250
+        source = _source_basename(filename) or "<unnamed stream>"
+        reason = "no station ID" if station_id is None else f"unknown station Z{station_id:04d}"
+        raise UnknownStationError(f"Cannot locate radar for {source!r} ({reason}).")
     return radar_info.loc[station_id, "Latitude"], radar_info.loc[station_id, "Longitude"],\
            radar_info.loc[station_id, "Elevation"], radar_info.loc[station_id, "Frequency"]
 
 def get_radar_sitename(filename):
     station_id = _station_id(filename)
-    if station_id is None:
-        return "Unknown"
     if station_id not in radar_info.index:
-        station_id = 9250
+        return "Unknown"
     return radar_info.loc[station_id, "Name"]
 
 def _get_radar_type(filename):

@@ -11,6 +11,8 @@ from collections import OrderedDict
 
 import numpy as np
 
+from .util import _require_site_coordinates
+
 
 RECORD_SIZE = 2432
 MSG_HEADER_SIZE = 16
@@ -441,6 +443,7 @@ def _pack_msg5(prd, icao):
 
 def write_nexrad_level2_msg31(prd, filename, field_names=None, strict=True, overwrite=False, icao=None):
     _ensure_ppi_volume(prd)
+    _require_site_coordinates(prd)
     path = _ensure_output_path(filename, overwrite=overwrite)
     selected_fields = _available_supported_fields(prd, NEXRAD_MSG31_FIELD_SPECS, field_names=field_names, strict=strict)
     field_specs = _fit_msg31_field_specs(prd, selected_fields)

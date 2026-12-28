@@ -32,17 +32,11 @@ def read_auto(filename, station_lon=None, station_lat=None, station_alt=None, ef
     """
     radar_type = radar_format(filename)
     if radar_type == "WSR98D":
-        WSR98DFile = __getattr__("WSR98DFile")
-        return WSR98DFile.WSR98D2NRadar(
-            WSR98DFile.WSR98DBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
+        return read_WSR98D(filename, station_lon, station_lat, station_alt, effective_earth_radius)
     elif radar_type == "NEXRAD_LEVEL2":
         raise TypeError("unsupported radar type: NEXRAD Level II archive import is not implemented.")
     elif radar_type == "SAB":
-        SABFile = __getattr__("SABFile")
-        return SABFile.SAB2NRadar(
-            SABFile.SABBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
+        return read_SAB(filename, station_lon, station_lat, station_alt, effective_earth_radius)
     elif radar_type == "CC":
         CCFile = __getattr__("CCFile")
         return CCFile.CC2NRadar(
@@ -69,9 +63,10 @@ def read_SAB(filename, station_lon=None, station_lat=None, station_alt=None, eff
     :param station_alt:  radar station altitude //units: meters
     """
     SABFile = __getattr__("SABFile")
-    return SABFile.SAB2NRadar(
+    inputs = SABFile.SAB2NRadar(
         SABFile.SABBaseData(filename, station_lon, station_lat, station_alt)
-    ).ToPRD(effective_earth_radius=effective_earth_radius)
+    )._prd_kwargs(effective_earth_radius)
+    return SABFile.PRD(**inputs)
 
 def read_CC(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None):
     """
@@ -105,9 +100,10 @@ def read_WSR98D(filename, station_lon=None, station_lat=None, station_alt=None, 
     :param station_alt:  radar station altitude //units: meters
     """
     WSR98DFile = __getattr__("WSR98DFile")
-    return WSR98DFile.WSR98D2NRadar(
+    inputs = WSR98DFile.WSR98D2NRadar(
         WSR98DFile.WSR98DBaseData(filename, station_lon, station_lat, station_alt)
-    ).ToPRD(effective_earth_radius=effective_earth_radius)
+    )._prd_kwargs(effective_earth_radius)
+    return WSR98DFile.PRD(**inputs)
 
 def read_PA(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None):
     """

@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
+import warnings
+
 import numpy as np
 from .BaseDataProtocol.SABProtocol import dtype_sab
 from .util import (
-    _byte_moment_table, _matched_rays, _prepare_for_read, _read_all, _unpack_from_buf,
+    UnknownStationError, _byte_moment_table, _matched_rays, _prepare_for_read, _read_all, _station_id, _unpack_from_buf,
     _validate_offset_length, date2num, get_radar_info, get_radar_sitename, julian2date, make_time_unit_str,
 )
 from ..core.NRadar import PRD
@@ -178,7 +180,17 @@ class SABBaseData(object):
 
     def get_latitude_longitude_altitude_frequency(self):
         """Return latitude, longitude, altitude, and radar frequency."""
-        lat, lon, alt, frequency = get_radar_info(self.filename)
+        try:
+            lat, lon, alt, frequency = get_radar_info(self.filename)
+        except UnknownStationError as exc:
+            lat = lon = alt = frequency = np.nan
+            if None in (self.station_lon, self.station_lat, self.station_alt):
+                warnings.warn(
+                    f"{exc} SAB contains no site coordinates. Unspecified site values and "
+                    "frequency are NaN. Supply station_lon, station_lat and station_alt "
+                    "(metres) before using georeferenced data.",
+                    UserWarning, stacklevel=2,
+                )
         if self.station_lon is not None:
             lon = self.station_lon
         if self.station_lat is not None:
@@ -333,7 +345,15 @@ class SAB2NRadar(object):
         for iray, radial in enumerate(self.radial):
             radial_fields = radial['fields']
             for ikey in field_keys:
-                fields[ikey][iray, :] = self._add_or_del_field(radial_fields.get(ikey), ikey)
+                data = radial_fields.get(ikey)
+                if data is None or not data.size:
+                    continue
+                row = fields[ikey][iray]
+                if ikey == "dBZ":
+                    target, source = self._get_dbz_resample_index(data.size)
+                    row[target] = data[source]
+                else:
+                    row[:data.size] = data[:self.max_bins]
         return fields
 
     def _build_extended_fields(self):
@@ -385,29 +405,10 @@ class SAB2NRadar(object):
         choose_right = np.abs(source[right] - target) < np.abs(target - source[left])
         nearest = np.where(choose_right, right, left)
         valid = (target >= source[0]) & (target <= source[-1])
-        self._dbz_index_cache[source_length] = (valid, nearest)
-        return valid, nearest
-
-    def _add_or_del_field(self, dat_ray, key):
-        """
-        Normalize a radial field to the common Doppler-aligned range grid.
-        :param dat_ray: radial field data.
-        :param key: field name.
-        """
-        length = self.max_bins
-        if dat_ray is None or dat_ray.size == 0:
-            return np.full(length, np.nan)
-        if key == "dBZ":
-            valid, nearest = self._get_dbz_resample_index(dat_ray.size)
-            out = np.full((length,), np.nan)
-            out[valid] = dat_ray[nearest[valid]]
-            return out
-        if dat_ray.size >= length:
-            return (dat_ray[:length]).ravel()
-        else:
-            out = np.full((length,), np.nan)
-            out[:dat_ray.size] = dat_ray
-            return out.ravel()
+        # Cache only the supported gate pairs. Other bins stay NaN.
+        indices = (np.flatnonzero(valid), nearest[valid])
+        self._dbz_index_cache[source_length] = indices
+        return indices
 
     def get_nradar_nyquist_speed(self):
         """array shape (nsweeps)"""
@@ -440,7 +441,15 @@ class SAB2NRadar(object):
 
     def to_prd(self, effective_earth_radius=None):
         """Build an ``NRadar.PRD`` object from the decoded SAB volume."""
-        return PRD(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
+        return PRD(**self._prd_kwargs(effective_earth_radius))
+
+    def _prd_kwargs(self, effective_earth_radius):
+        """Detach PRD inputs so one-shot readers can release raw rays before projection."""
+        metadata = {"original_container": "CINRAD/SAB", "radar_name": "CINRAD/SA/SB/CB/SC"}
+        station_id = _station_id(self.SAB.filename)
+        if station_id is not None and self.sitename != "Unknown":
+            metadata["site_code"] = f"Z{station_id:04d}"
+        return dict(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
                           range=self.range, azimuth=self.azimuth, elevation=self.elevation, latitude=self.latitude, \
                           longitude=self.longitude, altitude=self.altitude,
                           sweep_start_ray_index=self.sweep_start_ray_index, \
@@ -450,7 +459,7 @@ class SAB2NRadar(object):
                           nrays=self.nrays, nsweeps=self.nsweeps, sitename = self.sitename,
                           pyart_radar=None, effective_earth_radius=effective_earth_radius,
                           extended_fields=self.extended_fields,
-                          metadata={"original_container": "CINRAD/SAB", "radar_name": "CINRAD/SA/SB/CB/SC"})
+                          metadata=metadata)
 
     def ToPRD(self, effective_earth_radius=None):
         """Backward-compatible alias for ``to_prd``."""

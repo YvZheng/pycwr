@@ -149,7 +149,11 @@ class PRD(object):
                                                    elevation[istart:iend+1], altitude,
                                                    effective_earth_radius=self.effective_earth_radius)
             lon, lat = cartesian_to_geographic_aeqd(x, y, longitude, latitude)
-            isweep_data = xr.Dataset(coords={'azimuth': (['time', ], azimuth[istart:iend+1]),
+            moments = {
+                key: (("time", "range"), fields[key][istart:iend+1, :bins_per_sweep[idx]])
+                for key in keys
+            }
+            isweep_data = xr.Dataset(data_vars=moments, coords={'azimuth': (['time', ], azimuth[istart:iend+1]),
                                             'elevation': (['time',], elevation[istart:iend+1]),
                                              'x':(['time','range'], x),
                                              'y':(['time', 'range'], y),
@@ -167,7 +171,6 @@ class PRD(object):
             isweep_data.lon.attrs = DEFAULT_METADATA['lon']
             isweep_data.lat.attrs = DEFAULT_METADATA['lat']
             for ikey in keys:
-                isweep_data[ikey] = (['time','range'], fields[ikey][istart:iend+1, :bins_per_sweep[idx]])
                 mapped_name = CINRAD_field_mapping.get(ikey, ikey)
                 isweep_data[ikey].attrs = DEFAULT_METADATA.get(mapped_name, {
                     'units': 'unknown',

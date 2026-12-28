@@ -1,10 +1,14 @@
 """Regression tests for moment decoding and split sweeps in CINRAD archives."""
 import io
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from pycwr.io import read_SAB
+from pycwr.io import read_auto, read_SAB
+from pycwr.io.util import UnknownStationError, get_radar_info, get_radar_sitename
 from pycwr.io.SABFile import SABBaseData, SAB2NRadar
 from pycwr.io.WSR98DFile import WSR98DBaseData, WSR98D2NRadar
 from test_public_io_contracts import _packed, sab_fixture, wsr98d_fixture
@@ -31,6 +35,51 @@ class ReaderAlignmentTests(unittest.TestCase):
             self.assertEqual(end, len(payload))
             self.assertEqual(fields["dBZ"].dtype, np.float32)
             np.testing.assert_equal(fields["dBZ"], expected)
+
+    def test_unknown_site_never_inherits_nanjing_metadata(self):
+        for name in ("radar.bin", "Z0000_20260329064800.bin"):
+            with self.subTest(name=name):
+                with self.assertRaises(UnknownStationError):
+                    get_radar_info(name)
+                self.assertEqual(get_radar_sitename(name), "Unknown")
+                stream = io.BytesIO(sab_fixture())
+                stream.name = name
+                with self.assertWarnsRegex(UserWarning, "station_lon"):
+                    radar = read_auto(stream)
+                for field in ("longitude", "latitude", "altitude", "frequency"):
+                    self.assertTrue(np.isnan(radar.scan_info[field].item()))
+                self.assertTrue(np.isnan(radar.fields[0].lon.values).all())
+                self.assertTrue(np.isfinite(radar.fields[0].dBZ.values).any())
+
+    def test_missing_location_stops_geolocated_exports_and_compositing(self):
+        from pycwr.interp import RadarInterp
+
+        with self.assertWarns(UserWarning):
+            radar = read_SAB(io.BytesIO(sab_fixture()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unknown.bin"
+            for export in (radar.to_wsr98d, radar.to_nexrad_level2_msg31):
+                with self.assertRaisesRegex(ValueError, "station_lon"):
+                    export(path)
+                self.assertFalse(path.exists())
+            with patch.object(RadarInterp, "select_radar_files", return_value=[{"path": path}]), \
+                    patch.object(RadarInterp, "read_auto", return_value=radar):
+                with self.assertRaisesRegex(ValueError, "Missing radar location"):
+                    RadarInterp.run_radar_network_3d(
+                        "2026-03-29T06:48:00", radar_dirs=[directory], level_heights=[1000],
+                        lon_min=110, lon_max=111, lat_min=30, lat_max=31,
+                        lon_res_deg=0.01, lat_res_deg=0.01,
+                    )
+
+    def test_sab_manual_site_without_station_id(self):
+        radar = read_SAB(io.BytesIO(sab_fixture()), station_lon=120, station_lat=30, station_alt=0)
+        self.assertEqual(radar.summary()["site"], dict(longitude=120, latitude=30, altitude=0))
+        self.assertTrue(np.isnan(radar.scan_info.frequency.item()))
+        self.assertTrue(np.isfinite(radar.fields[0].lon.values).all())
+        with self.assertWarnsRegex(UserWarning, "station_lat"):
+            partial = read_SAB(io.BytesIO(sab_fixture()), station_lon=120)
+        self.assertEqual(partial.scan_info.longitude.item(), 120)
+        self.assertTrue(np.isnan(partial.scan_info.latitude.item()))
 
     def test_sab_prd_unambiguous_range_in_meters(self):
         prd = read_SAB(io.BytesIO(sab_fixture()))

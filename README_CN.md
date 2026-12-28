@@ -97,6 +97,12 @@ print(radar.available_fields())
 print(radar.sweep_summary()[0])
 ```
 
+SAB 文件不含站点坐标。请保留文件名中的站号（例如 `Z9200`）。如果站号缺失或站点表中查不到，读取器仍会返回观测值，站名为 `Unknown`，频率和未指定的站点参数为 `NaN`。定位信息不完整时会发出警告。绘图、组网或导出前，请用实际经度、纬度（度）和海拔（米）重新读取文件。
+
+```python
+radar = read_auto(path, station_lon=lon_deg, station_lat=lat_deg, station_alt=alt_m)
+```
+
 取某一层某一个场：
 
 ```python
@@ -561,6 +567,13 @@ wind = radar.retrieve_wind_volume_xy(
 - 总耗时确实下降
 
 ### 导出与互操作
+
+1.1.0 开发版支持将 PPI 体扫导出为标准 WSR-98D 基数据。文件名以 `.bz2` 结尾时自动压缩，也可显式传入 `compression="bz2"`。压缩等级 `compresslevel` 取 1–9，默认 9。已有文件默认受保护。站点表中查不到的 SAB 数据还需提供真实的站号和工作频率（`site_code` 和 `frequency`，频率单位为 GHz）。
+
+```python
+radar.to_wsr98d("volume.bin")
+radar.to_wsr98d("volume.bin.bz2", compresslevel=5)
+```
 
 常用导出接口：
 

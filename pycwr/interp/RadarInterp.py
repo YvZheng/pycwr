@@ -1845,6 +1845,9 @@ def run_radar_network_3d(
                 effective_earth_radius=effective_earth_radius,
             )
             station_info.append(_get_prd_station_info(prd))
+        if not np.isfinite(station_info[-1]).all():
+            raise ValueError(f"Missing radar location or altitude for {item['path']}. "
+                             "Check the station ID before compositing.")
     radar_lats = np.array([float(info[0]) for info in station_info], dtype=np.float64)
     radar_lons = np.array([float(info[1]) for info in station_info], dtype=np.float64)
     radar_alts = np.array([float(info[2]) for info in station_info], dtype=np.float64)

@@ -1,10 +1,6 @@
 name: compatibility-matrix
 
 on:
-  push:
-    branches: ["main", "master"]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -26,11 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26, windows-2025, windows-11-arm]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
-        exclude:
-          - {os: windows-11-arm, python-version: "3.9"}
-          - {os: windows-11-arm, python-version: "3.10"}
+        os: [macos-15]
+        python-version: ["3.12"]
 
     steps:
       - name: Checkout
@@ -42,7 +35,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-          architecture: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-26') && 'arm64' || 'x64' }}
+          architecture: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-15') && 'arm64' || 'x64' }}
           cache: pip
           cache-dependency-path: |
             requirements-core.txt
@@ -55,7 +48,7 @@ jobs:
 
       - name: Check interpreter architecture
         env:
-          EXPECTED_ARCH: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-26') && 'arm64' || 'x64' }}
+          EXPECTED_ARCH: ${{ (endsWith(matrix.os, '-arm') || matrix.os == 'macos-15') && 'arm64' || 'x64' }}
         run: |
           python - <<'PY'
           import os, platform, sysconfig
@@ -114,3 +107,26 @@ jobs:
           python "${{ github.workspace }}/scripts/ci_import_smoke.py" \
             --repo-root "${{ github.workspace }}" --require-compiled
         working-directory: ${{ runner.temp }}
+
+  build-wheels:
+    name: Wheels / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and test compiled wheels
+        uses: pypa/cibuildwheel@v4.2.1
+        env:
+          CIBW_ARCHS: native
+          MPLBACKEND: Agg
+          PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error

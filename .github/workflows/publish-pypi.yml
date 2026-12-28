@@ -10,6 +10,10 @@ on:
         description: "Publish tested artifacts to GitHub Releases and PyPI"
         type: boolean
         default: false
+      verify_candidate:
+        description: "Recheck the pinned release candidate without rebuilding it"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,10 +28,13 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       publish: ${{ steps.version.outputs.publish }}
+      candidate: ${{ steps.version.outputs.candidate }}
+      checksum: ${{ steps.version.outputs.checksum }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -37,9 +44,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           PUBLISH_INPUT: ${{ inputs.publish }}
+          VERIFY_CANDIDATE: ${{ inputs.verify_candidate }}
         run: |
           python - <<'PY'
-          import ast, os, pathlib, re
+          import ast, json, os, pathlib, re, subprocess
           module = ast.parse(pathlib.Path("pycwr/__init__.py").read_text())
           version = next(ast.literal_eval(n.value) for n in module.body
                          if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets))
@@ -51,19 +59,38 @@ jobs:
           publish = tagged or (os.environ["EVENT_NAME"] == "workflow_dispatch" and os.environ["PUBLISH_INPUT"] == "true")
           publish |= (os.environ["EVENT_NAME"] == "push" and ref == "refs/heads/master"
                       and os.environ["COMMIT_MESSAGE"].splitlines()[0] == "Release v" + version)
+          # Promotion always uses the previously tested bytes when a release has a pin.
+          pin = pathlib.Path(f"docs/releases/{version}.candidate.json")
+          verify_candidate = os.environ["VERIFY_CANDIDATE"] == "true"
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              if verify_candidate or (publish and pin.exists()):
+                  spec = json.loads(pin.read_text())
+                  assert re.fullmatch("[0-9a-f]{40}", spec["source"])
+                  assert re.fullmatch("[0-9a-f]{64}", spec["sha256sums"])
+                  assert isinstance(spec["run_id"], int) and spec["run_id"] > 0
+                  subprocess.run(["git", "merge-base", "--is-ancestor", spec["source"], "HEAD"], check=True)
+                  subprocess.run(["git", "diff", "--exit-code", spec["source"], "HEAD", "--", "pycwr",
+                                  "test", "scripts", "setup.py", "pyproject.toml", "MANIFEST.in",
+                                  "requirements-core.txt", "requirements-full.txt"], check=True)
+                  out.write(f"candidate={spec['run_id']}\nchecksum={spec['sha256sums']}\n")
               out.write(f"version={version}\npublish={str(publish).lower()}\n")
           PY
-      - run: python -m pip install --upgrade build twine
-      - run: python -m build --sdist
-      - run: python -m twine check dist/*
-      - uses: actions/upload-artifact@v5
+      - name: Build and check the source distribution
+        if: steps.version.outputs.candidate == ''
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build --sdist
+          python -m twine check dist/*
+      - uses: actions/upload-artifact@v6
+        if: steps.version.outputs.candidate == ''
         with:
           name: release-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
 
   build-wheels:
+    needs: build-sdist
+    if: needs.build-sdist.outputs.candidate == ''
     name: Wheels / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -80,7 +107,7 @@ jobs:
           CIBW_ARCHS: native
           MPLBACKEND: Agg
           PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: release-wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
@@ -88,6 +115,13 @@ jobs:
 
   verify-artifacts:
     needs: [build-sdist, build-wheels]
+    if: >-
+      !cancelled() && needs.build-sdist.result == 'success' &&
+      (needs.build-wheels.result == 'success' ||
+       (needs.build-wheels.result == 'skipped' && needs.build-sdist.outputs.candidate != ''))
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -97,24 +131,47 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@v6
+        if: needs.build-sdist.outputs.candidate == ''
         with:
           pattern: release-*
           merge-multiple: true
           path: dist/
+      - name: Download pinned distributions from this repository
+        if: needs.build-sdist.outputs.candidate != ''
+        uses: actions/download-artifact@v6
+        with:
+          name: candidate-distributions
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.build-sdist.outputs.candidate }}
+          path: dist/
+      - name: Authenticate the candidate manifest and check every file
+        if: needs.build-sdist.outputs.candidate != ''
+        working-directory: dist
+        env:
+          EXPECTED: ${{ needs.build-sdist.outputs.checksum }}
+        run: |
+          echo "$EXPECTED  SHA256SUMS" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS
+          mv SHA256SUMS ../accepted.sha256
       - run: python -m pip install twine packaging
-      - run: python -m twine check dist/*
+      - run: python -m twine check --strict dist/*
       - name: Verify all compiled wheels and produce checksums
         env:
           RELEASE_VERSION: ${{ needs.build-sdist.outputs.version }}
         run: python scripts/verify_release.py dist "$RELEASE_VERSION"
-      - uses: actions/upload-artifact@v5
+      - name: Confirm the regenerated manifest matches the pinned candidate
+        if: needs.build-sdist.outputs.candidate != ''
+        run: cmp accepted.sha256 dist/SHA256SUMS
+      - uses: actions/upload-artifact@v6
         with:
           name: verified-distributions
           path: dist/
 
   github-release:
     needs: [build-sdist, verify-artifacts]
-    if: needs.build-sdist.outputs.publish == 'true'
+    if: >-
+      !cancelled() && needs.verify-artifacts.result == 'success' &&
+      needs.build-sdist.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -131,8 +188,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build-sdist.outputs.version }}
         run: |
+          set -euo pipefail
           tag="v${RELEASE_VERSION}"
-          if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" == true ]]; then
+            gh release view "$tag" --json assets --jq '.assets[].name' > existing-assets.txt
+            for asset in dist/*; do
+              if ! grep -Fxq "$(basename "$asset")" existing-assets.txt; then
+                gh release upload "$tag" "$asset"
+              fi
+            done
+            gh release download "$tag" --dir staged
+            diff -qr dist staged
+            gh release edit "$tag" --target "$GITHUB_SHA" --draft=false --latest
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          elif gh release view "$tag" --json tagName >/dev/null 2>&1; then
             existing_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
             test "$existing_sha" = "$GITHUB_SHA"
             gh release download "$tag" --dir existing-release
@@ -159,7 +228,9 @@ jobs:
 
   publish-to-pypi:
     needs: [build-sdist, verify-artifacts, github-release]
-    if: needs.build-sdist.outputs.publish == 'true'
+    if: >-
+      !cancelled() && needs.verify-artifacts.result == 'success' &&
+      needs.github-release.result == 'success' && needs.build-sdist.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -173,7 +244,10 @@ jobs:
           name: verified-distributions
           path: dist/
       - name: Exclude checksum manifest from Python package upload
-        run: mv dist/SHA256SUMS SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          mv SHA256SUMS ../SHA256SUMS
       - name: Publish sdist and compiled wheels via Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
         with:

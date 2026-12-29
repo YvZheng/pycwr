@@ -342,8 +342,9 @@ def _read_station_info(path):
         return site["lLatitudeValue"] / 3600000., site["lLongitudeValue"] / 3600000., site["lHeight"] / 1000.
     if header[100:109] in (b"CINRAD/SC", b"CINRAD/CD"):
         from ..io.BaseDataProtocol.SCProtocol import dtype_sc
+        from ..io.SCFile import _sc_site
         site, _ = _unpack_from_buf(header, dtype_sc.RadarSitePos, dtype_sc.BaseDataHeader["RadarSite"])
-        return site["latitudevalue"] / 100., site["longitudevalue"] / 100., site["height"] / 1000.
+        return _sc_site(site)[:3]
     # SAB files have no coordinates of their own.
     return get_radar_info(path)[:3]
 

@@ -40,8 +40,8 @@ class SCFormat(object):
         ('BeamL', UINT16),           #水平波束宽度，以微秒为计数单位
         ('polarizations',UINT8),     #极化状况 # 0 = 水平 1 = 垂直 2 = 双偏振 3 = 圆偏振 4 = 其他
         ('sidelobe', INT8),          #第一旁瓣计数单位：db（注意：输入负号）
-        ('Power', UINT32),           #雷达脉冲峰值功率，以瓦为计数单位
-        ('wavelength',UINT32),       #波长，以微米为计数单位
+        ('Power', INT32),            #雷达脉冲峰值功率，以瓦为计数单位
+        ('wavelength', INT32),       #波长，以微米为计数单位
         ('logA', UINT16),            #对数接收机动态范围,以0.01db为计数单位
         ('LineA', UINT16),           #线性接收机动态范围,以0.01为计数单位
         ('AGCP', UINT16),            #AGC延迟量，以微秒为计数单位
@@ -98,7 +98,7 @@ class SCFormat(object):
         ('binnumber', 'u2'),   #本层扫描线水平方向的点数
         ('recordnumber', 'u2'),#  本层扫描线垂直方向的点数 	本层径向数
         ('Swangles', 'i2'),     #  本层的仰角，计数单位	：1/100度
-        ]),
+        ]).newbyteorder("<"),
         RadarObserationParam_2 = (
         ('RHIA', UINT16),  #作RHI时的所在方位角，计数单位为1/100度, 作其他扫描时不用
         ('RHIL', INT16),   #作RHI时的最低仰角，计数单位为1/100度 , 作其他扫描时不用

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import warnings
 import numpy as np
 from .BaseDataProtocol.SCProtocol import dtype_sc
 from .util import (
@@ -11,6 +12,38 @@ from ..core.NRadar import PRD
 from ..configure.pyart_config import get_metadata, get_fillvalue
 from ..configure.default_config import CINRAD_field_mapping, _LIGHT_SPEED
 from ..core.PyartRadar import Radar
+
+
+def _sc_site(site, wavelength=None, station_lon=None, station_lat=None, station_alt=None):
+    """Decode SC/CD site values for both volume and network readers."""
+    notes = []
+    lat, lon = site["latitudevalue"], site["longitudevalue"]
+    if station_lat is None or station_lon is None:
+        if abs(lat) <= 9000 and abs(lon) <= 18000 and not (lat and lon):
+            lat = lon = np.nan
+        elif 0 < abs(lat) <= 9000 and 0 < abs(lon) <= 18000:
+            notes.append("interpreting legacy site coordinates as centidegrees")
+            lat, lon = lat / 100., lon / 100.
+        else:
+            lat, lon = lat / 3600000., lon / 3600000.  # milliarcseconds, §1.3.1
+    lat = station_lat if station_lat is not None else lat
+    lon = station_lon if station_lon is not None else lon
+    alt = station_alt if station_alt is not None else site["height"] / 1000.
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        notes.append("missing or invalid coordinates set to NaN, supply station_lon and station_lat")
+        lat = lat if -90 <= lat <= 90 else np.nan
+        lon = lon if -180 <= lon <= 180 else np.nan
+    frequency = None
+    if wavelength is not None:
+        if wavelength > 0:
+            frequency = _LIGHT_SPEED / (1000. * wavelength)  # micrometres to GHz
+        else:
+            notes.append("invalid wavelength, assuming 2.765 GHz")
+            frequency = 2.765
+    if notes:
+        warnings.warn("SC/CD header: " + ", ".join(notes), UserWarning, stacklevel=3)
+    return lat, lon, alt, frequency
+
 
 class SCBaseData(object):
     """Decode SC/CD 1.0 base data."""
@@ -61,11 +94,24 @@ class SCBaseData(object):
         if BaseDataHeader_dict['RadarObserationParam_1']['stype'] <= 100:
             raise ValueError("Only volume-scan SC files are supported.")
         self.nsweeps = BaseDataHeader_dict['RadarObserationParam_1']['stype'] - 100
+        if self.nsweeps > 30:
+            raise ValueError("SC header allows at most 30 sweeps.")
         # Decode per-sweep layer parameters.
         BaseDataHeader_dict['LayerParam'] = np.frombuffer(buf_header, \
         dtype_sc.BaseDataHeader['LayerParamX30'],count=self.nsweeps, offset=dtype_sc.LayerParamPos)
-        # SC base data carries incorrect bin width metadata, keep the historical override.
-        BaseDataHeader_dict["binWidth"] = np.full_like(BaseDataHeader_dict['LayerParam']["binWidth"], 5000, dtype=np.int32)
+        layers = BaseDataHeader_dict["LayerParam"]
+        if not layers["recordnumber"].all():
+            raise ValueError("SC sweeps must contain at least one ray.")
+        if np.any(layers["binnumber"] > 998):
+            raise ValueError("SC records contain at most 998 range gates.")
+        # Fall back only for missing header values. Preserve valid per-sweep geometry.
+        if not layers["binnumber"].all() or not layers["binWidth"].all():
+            warnings.warn("SC/CD header: using 500 gates for missing counts and 500 m for "
+                          "missing gate spacing.", UserWarning, stacklevel=3)
+        self._bins = np.where(layers["binnumber"], layers["binnumber"], 500)
+        widths = layers["binWidth"].astype(np.int32)
+        widths[widths == 0] = 5000
+        BaseDataHeader_dict["binWidth"] = widths
         # Decode the remaining observation parameters.
         BaseDataHeader_dict['RadarObserationParam_2'], _ = _unpack_from_buf(buf_header,\
             dtype_sc.RadarObserationParamPos_2, dtype_sc.BaseDataHeader['RadarObserationParam_2'])
@@ -76,42 +122,30 @@ class SCBaseData(object):
         return BaseDataHeader_dict
 
     def _parse_radial(self):
+        """Decode the four interleaved byte fields using the §1.4 code tables."""
         radial = []
-        payload = self._radial_buf
         pos = 0
-        for isweep in range(self.nsweeps):
-            MaxV = self.header['LayerParam']['MaxV'][isweep] / 100.
-            for _ in range(self.header['LayerParam']['recordnumber'][isweep]):
-                buf_radial = payload[pos:pos + dtype_sc.PerRadialSize]
+        header, dtype = dtype_sc.RadialHeader(), dtype_sc.RadialData()
+        codes = np.arange(256, dtype=np.float64)
+        codes[0] = np.nan
+        intensity = ((codes - 64) / 2).astype(np.float32)
+        layers = self.header["LayerParam"]
+        if not layers["MaxV"].all():
+            warnings.warn("SC/CD header: MaxV is zero. V and W are NaN in the affected sweeps.",
+                          UserWarning, stacklevel=3)
+        for layer, bins in zip(layers, self._bins):
+            max_v = layer["MaxV"] / 100. or np.nan
+            velocity = (max_v * (codes - 128) / 127.5).astype(np.float32)
+            velocity[128] = np.nan  # Echo present, no velocity measurement.
+            width = (max_v * codes / 256).astype(np.float32)
+            for _ in range(layer["recordnumber"]):
+                ray, size = _unpack_from_buf(self._radial_buf, pos, header)
+                data = np.frombuffer(self._radial_buf, dtype, count=bins, offset=pos + size)
+                ray["fields"] = {"dBZ": intensity[data["dBZ"]], "dBT": intensity[data["dBT"]],
+                                 "V": velocity[data["V"]], "W": width[data["W"]]}
+                radial.append(ray)
                 pos += dtype_sc.PerRadialSize
-                radial.append(self._parse_radial_single(buf_radial, 0, MaxV, -1))
         return radial
-
-    def _parse_radial_single(self, buf_radial, start_pos, MaxV, num_bins=-1):
-        """
-        :param buf_radial:
-        :param start_pos: starting byte offset.
-        :param num_bins: number of bins.
-        :return:
-        """
-        radial_dict = {}
-        radial_dict_tmp, size_tmp = _unpack_from_buf(buf_radial, start_pos, dtype_sc.RadialHeader())
-        radial_dict.update(radial_dict_tmp)
-        radial_dict['fields'] = {}
-        # Historical files may contain invalid trailing radial values.
-        #RadialData = np.frombuffer(buf_radial, dtype_sc.RadialData(),\
-        #                                 count=num_bins, offset=start_pos+size_tmp)
-        RadialData = np.frombuffer(buf_radial, dtype_sc.RadialData(),\
-                                         count=500, offset=start_pos+size_tmp)
-        radial_dict['fields']['dBZ'] = np.where(RadialData['dBZ'] != 0,\
-                            (RadialData['dBZ'].astype(int) - 64)/2., np.nan).astype(np.float32)
-        radial_dict['fields']['dBT'] = np.where(RadialData['dBT'] != 0, \
-                        (RadialData['dBT'].astype(int) - 64) / 2., np.nan).astype(np.float32)
-        radial_dict['fields']['V'] = np.where(RadialData['V'] != 0, \
-                       MaxV * (RadialData['V'].astype(int) - 128) / 128., np.nan).astype(np.float32)
-        radial_dict['fields']['W'] = np.where(RadialData['W'] != 0, \
-                        MaxV * RadialData['W'].astype(int) /256., np.nan).astype(np.float32)
-        return radial_dict
 
     def get_nyquist_velocity(self):
         """Return the per-ray Nyquist velocity."""
@@ -129,13 +163,20 @@ class SCBaseData(object):
         """Return the acquisition time for each ray."""
         Start_params = self.header['RadarObserationParam_1']
         End_params = self.header['RadarObserationParam_2']
+        if min(Start_params['syear'], End_params['Eyear']) < 100:
+            warnings.warn("SC/CD timestamps contain a two-digit year. Verify the century "
+                          "before using the literal header years.", UserWarning, stacklevel=2)
         start_time = datetime.datetime(year=Start_params['syear'], month=Start_params['smonth'],
                                        day=Start_params['sday'], hour=Start_params['shour'],
-                                       minute=Start_params['sminute'], second=Start_params['ssecond'])
+                                       minute=Start_params['sminute'], second=Start_params['ssecond'],
+                                       microsecond=Start_params['smillisecond'])
         end_time = datetime.datetime(year=End_params['Eyear'], month=End_params['Emonth'],
                                        day=End_params['Eday'], hour=End_params['Ehour'],
-                                       minute=End_params['Eminute'], second=End_params['Esecond'])
-        return pd.date_range(start_time, end_time, periods=self.nrays).to_pydatetime() - datetime.timedelta(hours=8)
+                                       minute=End_params['Eminute'], second=End_params['Esecond'],
+                                       microsecond=End_params['Etenth'] * 10000)
+        # Interpolate offsets so a short year need not fit pandas' nanosecond epoch.
+        offsets = pd.timedelta_range(datetime.timedelta(), end_time - start_time, periods=self.nrays)
+        return start_time - datetime.timedelta(hours=8) + offsets.to_numpy(dtype="timedelta64[us]").astype(object)
 
     def get_sweep_end_ray_index(self):
         """Return the inclusive end index of each sweep."""
@@ -149,28 +190,26 @@ class SCBaseData(object):
         return self.sweep_end_ray_index_add1 - self.sweep_start_ray_index
 
     def get_azimuth(self):
-        """Return the azimuth angle for each ray."""
-        return np.concatenate([
-            np.linspace(0.0, 360.0, int(count), endpoint=False)
-            for count in self.get_rays_per_sweep()
-        ])
+        """Return each ray's circular midpoint in degrees, including crossings of north."""
+        angles = np.array([(ray["sStrAz"], ray["sEndAz"]) for ray in self.radial])
+        start, end = angles.T
+        delta = (end - start + 32768) % 65536 - 32768
+        azimuth = (start + delta / 2) % 65536 * (360. / 65536)
+        for lo, hi in zip(self.sweep_start_ray_index, self.sweep_end_ray_index_add1):
+            if not angles[lo:hi].any():
+                warnings.warn("SC/CD header: missing azimuths, assuming evenly spaced rays.",
+                              UserWarning, stacklevel=2)
+                azimuth[lo:hi] = np.linspace(0., 360., hi - lo, endpoint=False)
+        return azimuth
 
     def get_elevation(self):
-        """Return the elevation angle for each ray."""
-        return np.array([(iray['sStrEl'] + iray['sEndEl'])*180./65536 for iray in self.radial])
+        """Return ray midpoints. The elevation encoder spans 120°, not 360°."""
+        return np.array([(ray["sStrEl"] + ray["sEndEl"]) * (60. / 65536) for ray in self.radial])
 
     def get_latitude_longitude_altitude_frequency(self):
         """Return latitude, longitude, altitude, and radar frequency."""
-        lat, lon, alt, frequency =  self.header['RadarSite']['latitudevalue']/100., \
-                                    self.header['RadarSite']['longitudevalue']/100., \
-                                    self.header['RadarSite']['height'] / 1000., 2.765
-        if self.station_lon is not None:
-            lon = self.station_lon
-        if self.station_lat is not None:
-            lat = self.station_lat
-        if self.station_alt is not None:
-            alt = self.station_alt
-        return lat, lon, alt, frequency
+        return _sc_site(self.header["RadarSite"], self.header["RadarPerformanceParam"]["wavelength"],
+                        self.station_lon, self.station_lat, self.station_alt)
 
     def get_scan_type(self):
         """Return the scan type string."""
@@ -239,16 +278,19 @@ class SC2NRadar(object):
         return np.array([self.radial[idx]['fields']['dBZ'].size for idx in self.sweep_start_ray_index])
 
     def get_range_per_radial(self, length):
-        """Return gate-center ranges for a radial of ``length`` bins."""
+        """Return the first sweep's radial gate ranges, in metres."""
         Resolution = self.SC.header['binWidth'][0]/10.
         return np.linspace(Resolution, Resolution * length, length)
 
     def _get_fields(self):
-        """Assemble all fields into dense 2-D arrays."""
+        """Keep the dense bridge arrays, padding shorter sweeps with missing values."""
         fields = {}
-        field_keys = self.radial[0]['fields'].keys()
-        for ikey in field_keys:
-            fields[ikey] = np.array([(iray['fields'][ikey]).ravel() for iray in self.radial])
+        for key in self.radial[0]['fields']:
+            data = np.full((self.nrays, self.max_bins), np.nan, dtype=np.float32)
+            for i, ray in enumerate(self.radial):
+                values = ray['fields'][key]
+                data[i, :values.size] = values
+            fields[key] = data
         return fields
 
     def get_nradar_nyquist_speed(self):
@@ -272,9 +314,13 @@ class SC2NRadar(object):
 
     def to_prd(self, effective_earth_radius=None):
         """Build an ``NRadar.PRD`` object from the decoded SC volume."""
-
+        widths = self.SC.header["binWidth"]
+        ranges = self.range
+        if np.any(widths != widths[0]):
+            ranges = tuple(np.arange(1, n + 1) * (width / 10.)
+                           for n, width in zip(self.bins_per_sweep, widths))
         return PRD(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
-                          range=self.range, azimuth=self.azimuth, elevation=self.elevation, latitude=self.latitude, \
+                          range=ranges, azimuth=self.azimuth, elevation=self.elevation, latitude=self.latitude, \
                           longitude=self.longitude, altitude=self.altitude,
                           sweep_start_ray_index=self.sweep_start_ray_index, \
                           sweep_end_ray_index=self.sweep_end_ray_index, fixed_angle=self.get_fixed_angle(), \

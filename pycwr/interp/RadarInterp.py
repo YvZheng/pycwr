@@ -38,7 +38,7 @@ from ..core.RadarProduct import (
 from ..core.RadarGridC import get_CAPPI_3d, get_CR_xy as _get_cr_xy
 from ..core.transforms import cartesian_xyz_to_antenna
 from ..io import read_auto
-from ..io.util import UnknownStationError, _prepare_for_read, _unpack_from_buf, get_radar_info
+from ..io.util import UnknownStationError, _is_cc_model, _prepare_for_read, _unpack_from_buf, get_radar_info
 
 
 _FILENAME_TIME_RE = re.compile(r"(\d{14})")
@@ -329,14 +329,18 @@ def _read_station_info(path):
     with _prepare_for_read(path) as stream:
         header = stream.read(256)
     if header[:4] == b"RSTM":
-        if header[8:12] == b"\x10\x00\x00\x00":
+        phased_array = header[8:12] == b"\x10\x00\x00\x00"
+        if phased_array:
             from ..io.BaseDataProtocol.PAProtocol import dtype_PA as protocol
         else:
             from ..io.BaseDataProtocol.WSR98DProtocol import dtype_98D as protocol
         site, _ = _unpack_from_buf(header, protocol.SiteConfigurationBlockPos,
                                    protocol.BaseDataHeader["SiteConfigurationBlock"])
+        if phased_array:
+            from ..io.PAFile import _pa_site
+            return _pa_site(site)
         return site["Latitude"], site["Longitude"], site["Height"]
-    if header[116:125] == b"CINRAD/CC":
+    if _is_cc_model(header[116:136]):
         from ..io.BaseDataProtocol.CCProtocol import dtype_cc
         site, _ = _unpack_from_buf(header, dtype_cc.HeaderSize1_pos, dtype_cc.BaseDataHeader["RadarHeader1"])
         return site["lLatitudeValue"] / 3600000., site["lLongitudeValue"] / 3600000., site["lHeight"] / 1000.

@@ -446,6 +446,12 @@ def _radar_size(stream):
     raise ValueError(f"Radar file exceeds the maximum allowed decoded size of {limit} bytes.")
 
 
+def _is_cc_model(field):
+    """Recognize the 20-byte CC model field at offset 116."""
+    model = field.partition(b"\0")[0].rstrip()
+    return model.startswith(b"CINRAD/CC") or model == b"CINRAD-CC-D"
+
+
 def radar_format(filename):
     borrowed = hasattr(filename, 'read')
     fh = _prepare_for_read(filename)
@@ -468,9 +474,7 @@ def radar_format(filename):
         fh.seek(100, 0)
         header = fh.read(36)
         is_sc = header[:9] in (b"CINRAD/SC", b"CINRAD/CD")
-        # The 20-byte model field at offset 116 also occurs as CINRAD-CC-D.
-        model = header[16:].partition(b"\0")[0].rstrip()
-        is_cc = model.startswith(b"CINRAD/CC") or model == b"CINRAD-CC-D"
+        is_cc = _is_cc_model(header[16:])
         if is_cc or is_sc:
             size = _radar_size(fh)
             if is_cc and (size - 1024) % 3000 == 0:

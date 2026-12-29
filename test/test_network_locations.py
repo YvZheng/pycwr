@@ -34,13 +34,25 @@ class NetworkLocationTests(unittest.TestCase):
         return network.run_radar_network_3d(**{**kwargs, **options})
 
     def test_site_headers_take_precedence_over_a_known_station_name(self):
-        for fixture in (wsr98d_fixture, pa_fixture, cc_fixture, sc_fixture):
+        def cc_d_fixture():
+            return cc_fixture(radar_type=b"CINRAD-CC-D")
+
+        for fixture in (wsr98d_fixture, pa_fixture, cc_fixture, cc_d_fixture, sc_fixture):
             with self.subTest(fixture=fixture.__name__):
                 self.path.write_bytes(bz2.compress(fixture()))
                 site = read_auto(self.path).summary()["site"]
                 with patch.object(network, "get_radar_info", side_effect=AssertionError("station lookup")):
                     self.assertEqual(network._read_station_info(self.path),
                                      (site["latitude"], site["longitude"], site["altitude"]))
+
+    def test_pa_missing_altitude_cannot_become_a_network_site(self):
+        data = bytearray(pa_fixture())
+        data[80:84] = (-2147483648).to_bytes(4, "little", signed=True)
+        self.path.write_bytes(bz2.compress(data))
+        with self.assertWarnsRegex(UserWarning, "station_alt"):
+            self.assertTrue(np.isnan(network._read_station_info(self.path)[2]))
+        with self.assertWarnsRegex(UserWarning, "station_alt"), self.assertRaisesRegex(ValueError, "location"):
+            self.mosaic()
 
     def test_embedded_or_malformed_station_codes_do_not_locate_sab(self):
         for name in ("dbz9250.bin", "SR_ZB12345_9200.bin", "Z92500_9200.bin", "Z9250A_9200.bin",

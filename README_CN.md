@@ -4,7 +4,7 @@
 
 pycwr 用于读取中国天气雷达基数据、生成雷达产品、绘图和导出。支持 WSR-98D、SAB、CC、SC 和 PA。输入应为雷达基数据，已生成的业务产品文件不在读取范围内。
 
-**[PyPI 正式版 1.0.10](https://pypi.org/project/pycwr/1.0.10/)** 的平台和单位约定见[发布说明](docs/releases/1.0.10.md)和[原生验收记录](docs/releases/1.0.10-review-cn.md)。**本分支为 [1.1.0 开发版](docs/releases/1.1.0.md)**，尚未发布。包内版本号仍为 `1.0.10`，请在独立环境试用。
+**[PyPI 正式版 1.0.10](https://pypi.org/project/pycwr/1.0.10/)** 的平台和单位约定见[发布说明](docs/releases/1.0.10.md)和[原生验收记录](docs/releases/1.0.10-review-cn.md)。**本分支为 [1.1.0 开发版](docs/releases/1.1.0.md)**，尚未发布。包内版本号为 `1.1.0`，请在独立环境试用。
 
 ## 安装
 

@@ -6,7 +6,7 @@ Read Chinese weather radar volumes, compute products, plot observations and expo
 
 **[Stable release on PyPI · 1.0.10](https://pypi.org/project/pycwr/1.0.10/)** · [Platforms and units](docs/releases/1.0.10.md) · [Native build checks in Chinese](docs/releases/1.0.10-review-cn.md)
 
-**This branch contains [1.1.0 in development](docs/releases/1.1.0.md).** It still reports `1.0.10`. Use a separate environment to try the local source.
+**This branch contains [1.1.0 in development](docs/releases/1.1.0.md).** The package reports `1.1.0` and is awaiting publication. Use a separate environment to try the local source.
 
 ## Installation
 

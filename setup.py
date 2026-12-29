@@ -82,7 +82,7 @@ def _build_extensions():
 
 setup(
     name=DISTNAME,
-    version="1.0.10",
+    version="1.1.0",
     author=AUTHOR,
     license=LICENSE,
     author_email=AUTHOR_EMAIL,

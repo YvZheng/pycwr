@@ -2,7 +2,8 @@ from libc.math cimport sin, cos, asin, tan, atan2, sqrt, fabs, isfinite, NAN
 import numpy as np
 cimport numpy as cnp
 import cython
-from .RadarGrid import _check_grid, _check_sweep, _check_volume, _composite, _RANGE_ATOL_M, _ANGLE_ATOL_DEG
+from .RadarGrid import (_check_grid, _check_sweep, _check_volume, _composite,
+                        _half_beam_width, _RANGE_ATOL_M, _ANGLE_ATOL_DEG)
 
 cdef double PI = 3.141592653589793
 cdef double DEG2RAD = PI / 180.0
@@ -54,10 +55,14 @@ cdef inline int _search_right_1d(const cnp.float64_t[:] values, double target) n
     return <int>lo
 
 
-cdef inline int _bracket(const cnp.float64_t[:] values, double* target, double atol) noexcept nogil:
+cdef inline int _bracket(const cnp.float64_t[:] values, double* target, double atol, bint cyclic) noexcept nogil:
+    if cyclic and target[0] >= 360. - atol:
+        target[0] = 0.
     cdef int i = _search_right_1d(values, target[0] + atol)
     if i and fabs(target[0] - values[i - 1]) <= atol:
         target[0] = values[i - 1]
+    if cyclic:
+        return i
     return min(max(i, 1), values.shape[0] - 1)
 
 
@@ -283,7 +288,7 @@ cdef inline double _interp_sweep_sample(
             return fillvalue
         r_value = range_view[0]
 
-    iaz = _search_right_1d(azimuth_view, az_value)
+    iaz = _bracket(azimuth_view, &az_value, ANGLE_ATOL, True)
     if iaz >= naz:
         iaz = 0
         az_value -= 360.0
@@ -292,7 +297,7 @@ cdef inline double _interp_sweep_sample(
     else:
         az_last = azimuth_view[iaz - 1]
 
-    ir = _bracket(range_view, &r_value, RANGE_ATOL)
+    ir = _bracket(range_view, &r_value, RANGE_ATOL, False)
 
     er0 = _interp_linear(az_value, az_last, azimuth_view[iaz], value_view[iaz - 1, ir - 1], value_view[iaz, ir - 1], fillvalue)
     er1 = _interp_linear(az_value, az_last, azimuth_view[iaz], value_view[iaz - 1, ir], value_view[iaz, ir], fillvalue)
@@ -405,11 +410,8 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
     cdef bint use_highest_sweep = blind_code == 4
     if Ne == 0:
         return GridValue
-    if beam_width_deg <= 0.0:
-        beam_width_deg = 1.0
-    beam_half = beam_width_deg * 0.5
-    if beam_half < 0.1:
-        beam_half = 0.1
+    if Ne == 1:
+        beam_half = _half_beam_width(beam_width_deg, stacklevel=2)
     for ix in range(Nx):
         for iy in range(Ny):
             _cartesian_to_antenna_impl(grid_x_view[ix, iy], grid_y_view[ix, iy], level_height, radar_height, radius, &az, &r, &el)
@@ -440,7 +442,7 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
                 lower_index = Ne - 1
                 upper_index = lower_index
             else:
-                ie = _bracket(elevation_view, &el, ANGLE_ATOL)
+                ie = _bracket(elevation_view, &el, ANGLE_ATOL, False)
                 lower_index = ie - 1
                 upper_index = ie
 

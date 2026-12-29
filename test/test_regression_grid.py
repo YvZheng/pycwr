@@ -9,6 +9,37 @@ import numpy as np
 
 
 class RadarGridConsistencyTests(unittest.TestCase):
+    def test_exact_ray_and_north_seam_choose_the_same_neighbours(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        az = np.array([0., 90., 132.36328125, 180., 270.])
+        gates = np.array([500., 1500.])
+        field = np.repeat([[-999.], [12.], [-999.], [18.], [31.]], 2, axis=1)
+        rays = np.array([[-1e-6, 360. - 1e-12, 0., 360., az[2] - 1e-6, az[2] - 1e-12, az[2]]])
+        x, y, _ = RadarGrid.antenna_to_cartesian(1000., rays, .5, 100.)
+        for backend in (RadarGrid, RadarGridC):
+            actual = backend.ppi_to_grid(az, gates, .5, field, 100., x, y, -999.)
+            np.testing.assert_allclose(actual, [[31., 12., 12., 12., 12., 18., 18.]])
+
+    def test_single_sweep_width_is_consistent_across_backends(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        az = np.arange(4.) * 90
+        gates = np.array([500., 1500.])
+        field = np.full((4, 2), 15.)
+        x, y, z = RadarGrid.antenna_to_cartesian(1000., np.array([[90.]]), .75, 100.)
+        args = ([az], [gates], np.array([.5]), [field], 100., x, y, z.item(), -999.)
+        for backend in (RadarGrid, RadarGridC):
+            self.assertEqual(backend.get_CAPPI_xy(*args).item(), 15.)
+            self.assertEqual(backend.get_CAPPI_xy(*args, beam_width_deg=.1).item(), -999.)
+            for width in (0., -1., np.nan, np.inf, -np.inf):
+                with self.assertWarnsRegex(RuntimeWarning, "beam_width_deg") as warning:
+                    self.assertEqual(backend.get_CAPPI_xy(*args, beam_width_deg=width).item(), 15.)
+                self.assertEqual(warning.filename, __file__)
+                with self.assertWarns(RuntimeWarning):
+                    outside = backend.get_CAPPI_xy(*args[:7], 200., -999., beam_width_deg=width)
+                self.assertEqual(outside.item(), -999.)
+
     def test_missing_gate_uses_same_side_after_projection(self):
         from pycwr.core import RadarGrid, RadarGridC
 

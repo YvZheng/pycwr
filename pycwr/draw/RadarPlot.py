@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import FuncFormatter
@@ -43,6 +45,22 @@ def _require_mpl_axes(ax):
 
 def _require_cartopy_axes(ax):
     require_cartopy_axes(ax)
+
+
+def _section_options(interpolation, sample_spacing):
+    # Older radar objects may implement only the original extraction signature.
+    options = {}
+    if interpolation != "linear":
+        options["interpolation"] = interpolation
+    if sample_spacing is not None:
+        options["sample_spacing"] = sample_spacing
+    return options
+
+
+def _map_extent(extend, extent):
+    if extend is not None and extent is not None:
+        raise ValueError("Specify only one of extent and extend.")
+    return extent if extent is not None else extend
 
 
 def _vvp_background(ax, field, style, max_range_km, alpha):
@@ -241,6 +259,9 @@ class Graph(object):
         labels=None,
         continuously=False,
         point_units="km",
+        *,
+        interpolation="linear",
+        sample_spacing=None,
         **kwargs
     ):
         _require_mpl_axes(ax)
@@ -266,6 +287,7 @@ class Graph(object):
             field_name=field_key,
             point_units=point_units,
             range_mode=range_mode,
+            **_section_options(interpolation, sample_spacing),
         )
         if title is None:
             title = default_section_title(self.Radar, section)
@@ -501,6 +523,10 @@ class Graph(object):
         speed = np.asarray(retrieval["wind_speed"].values, dtype=np.float64)
         artist = None
         if background_field is not None:
+            if self.Radar is None:
+                raise ValueError(
+                    "background_field requires radar data. Use plot_vvp(radar, retrieval=result, background_field=...)."
+                )
             background_data, background_key = resolve_field_data(
                 self.Radar,
                 sweep,
@@ -599,6 +625,13 @@ class GraphMap(object):
         self.Radar = NRadar
         self.transform = transform
 
+    def _map_options(self, options):
+        if options is None:
+            return MapOptions(data_crs=self.transform)
+        if options.data_crs is None:
+            return replace(options, data_crs=self.transform)
+        return options
+
     def plot_ppi_map(
         self,
         ax,
@@ -617,9 +650,12 @@ class GraphMap(object):
         title=None,
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         field, field_key = resolve_field_data(self.Radar, sweep_num, field_name, range_mode=range_mode)
         style = resolve_field_style(
             self.Radar,
@@ -645,10 +681,10 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
-        ax.set_title(title or default_sweep_title(self.Radar, sweep_num), fontsize=14)
+        ax.set_title(default_sweep_title(self.Radar, sweep_num) if title is None else title, fontsize=14)
         return ax
 
     def plot_cappi_map(
@@ -668,9 +704,12 @@ class GraphMap(object):
         title=None,
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         if extend is None:
             reference_field = self.Radar.get_sweep_field(0, "dBZ", range_mode=range_mode)
             extend = (
@@ -700,10 +739,10 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
-        ax.set_title(title or "CAPPI %dm" % level_height, fontsize=14)
+        ax.set_title("CAPPI %dm" % level_height if title is None else title, fontsize=14)
         return ax
 
     def plot_crf_map(
@@ -722,9 +761,12 @@ class GraphMap(object):
         title="Composite Reflectivity",
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         if extend is None:
             reference_field = self.Radar.get_sweep_field(0, "dBZ", range_mode=range_mode)
             extend = (
@@ -754,7 +796,7 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
         ax.set_title(title, fontsize=14)
@@ -779,6 +821,9 @@ class GraphMap(object):
         height_km=(0, 18),
         labels=None,
         continuously=False,
+        *,
+        interpolation="linear",
+        sample_spacing=None,
         **kwargs
     ):
         _require_mpl_axes(ax)
@@ -807,6 +852,7 @@ class GraphMap(object):
             end_lonlat,
             field_name=field_key,
             range_mode=range_mode,
+            **_section_options(interpolation, sample_spacing),
         )
         if labels is None:
             labels = ("(Longitude, Latitude) (degrees)", "Height (km)")

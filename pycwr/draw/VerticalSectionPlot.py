@@ -7,7 +7,7 @@ from matplotlib.ticker import FuncFormatter
 from ._plot_core import (
     ColorbarOptions as ColorbarOptions,
     PlotStyle as PlotStyle,
-    color_options, section_source_sweep,
+    _rhi_plot_data, color_options,
     array_style,
     as_numpy,
     create_standard_axes,
@@ -50,9 +50,7 @@ class VerticalSection(object):
         axis_labels=None,
         **kwargs
     ):
-        section = self.NRadar.extract_rhi(azimuth=azimuth, field_name=field_name, range_mode=range_mode)
-        sweep = section_source_sweep(section)
-        field, field_key = resolve_field_data(self.NRadar, sweep, section.attrs["field_name"], range_mode=range_mode)
+        section, sweep, field, field_key = _rhi_plot_data(self.NRadar, azimuth, field_name, range_mode)
         style = resolve_field_style(
             self.NRadar,
             sweep,

@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from importlib import import_module
 import math
+import warnings
 from typing import Any, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
@@ -189,6 +190,20 @@ def section_source_sweep(section):
     if section.attrs.get("scan_type") == "rhi" and "source_sweep" in section:
         return int(section.source_sweep.values[0])
     return 0
+
+
+def _rhi_plot_data(radar, azimuth, requested, range_mode):
+    """Use the extracted field for styling and disclose a fallback to another moment."""
+    section = radar.extract_rhi(azimuth=azimuth, field_name=requested, range_mode=range_mode)
+    actual = section.attrs["field_name"]
+    if requested not in (actual, CINRAD_field_mapping.get(actual)):
+        warnings.warn(
+            f"RHI requested field {requested!r} is unavailable. Plotting {actual!r} instead.",
+            UserWarning, stacklevel=3,
+        )
+    sweep = section_source_sweep(section)
+    field, key = resolve_field_data(radar, sweep, actual, range_mode=range_mode)
+    return section, sweep, field, key
 
 
 def default_section_title(radar, section):

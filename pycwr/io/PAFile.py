@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
+import warnings
+
 import numpy as np
+
+from ._volume import native_fields as _native_fields
 from .BaseDataProtocol.PAProtocol import dtype_PA
 from .util import (
     _prepare_for_read,
@@ -24,12 +28,33 @@ MAX_PA_MOMENTS_PER_RADIAL = 64
 MAX_PA_MOMENT_DATA_BYTES = 32 * 1024 * 1024
 PA_VALID_CODE_MIN = 5
 PA_REFLECTIVITY_FIELDS = ("dBT", "dBZ", "Zc")
-PA_MOMENT_BIN_DTYPES = {1: "u1", 2: "u2"}
+PA_MOMENT_BIN_DTYPES = {1: "u1", 2: "<u2"}
+_PA_DOPPLER_FIELDS = ("V", "Vc", "W", "Wc", "VELSZ")
+
+
+def _pa_site(site, station_lon=None, station_lat=None, station_alt=None):
+    """Resolve the PA site identically for full volumes and header-only reads."""
+    lat = site["Latitude"] if station_lat is None else station_lat
+    lon = site["Longitude"] if station_lon is None else station_lon
+    alt = site["Height"] if station_alt is None else station_alt
+    if not -90 <= lat <= 90:
+        lat = np.nan
+    if not -180 <= lon <= 180:
+        lon = np.nan
+    if station_alt is None and not 0 <= alt <= 9000:
+        alt = np.nan
+    if not np.isfinite((lat, lon, alt)).all():
+        warnings.warn(
+            "PA site coordinates are missing or invalid. Unresolved values are NaN. "
+            "Supply station_lon, station_lat and station_alt (metres) for georeferenced data.",
+            UserWarning, stacklevel=3,
+        )
+    return lat, lon, alt
 
 
 class PABaseData(object):
     """
-    解码新一代双偏振的数据格式
+    解码相控阵天气雷达基数据。
     """
 
     def __init__(self, filename, station_lon=None, station_lat=None, station_alt=None):
@@ -60,8 +85,9 @@ class PABaseData(object):
         :param fid: file fid
         :return:
         """
-        if _read_exact(self.fid, 12, "PA file signature")[8:] != b'\x10\x00\x00\x00':
-            raise ValueError("File is not a standard phase-array base file.")
+        signature = _read_exact(self.fid, 12, "PA file signature")
+        if signature[:4] != b'RSTM' or signature[8:] != b'\x10\x00\x00\x00':
+            raise ValueError("Expected a phased-array base data file (RSTM, type 16).")
         self.fid.seek(0, 0)
         return
 
@@ -93,6 +119,13 @@ class PABaseData(object):
         )
         BaseDataHeader["BeamConfig"] = np.frombuffer(beam_buf, dtype_PA.BaseDataHeader['BeamConfigurationBlock'])
         BaseDataHeader['CutConfig'] = np.frombuffer(cut_buf, dtype_PA.BaseDataHeader['CutConfigurationBlock'])
+        # The site block contains two integers, not beam widths (CMA 2020,
+        # table 2-3). Keep the legacy keys as first-transmit-beam summaries.
+        beams = BaseDataHeader["BeamConfig"]
+        site = BaseDataHeader["SiteConfig"]
+        for alias, key in (("BeamWidthHori", "TxBeamWidthH"), ("BeamWidthVert", "TxBeamWidthV")):
+            width = float(beams[key][0]) if beam_count else np.nan
+            site[alias] = np.nan if width == -999999. else width
         return BaseDataHeader
 
     @staticmethod
@@ -147,6 +180,17 @@ class PABaseData(object):
         if not self.radial:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
+        # In acquisition order a wide transmit beam may produce several
+        # receive elevations at once. Group by cut without sorting within it.
+        if self.nsweeps > 1 and self.header["TaskConfig"]["RayOrder"] == 0:
+            numbers = {ray["ElevationNumber"] for ray in self.radial}
+            if numbers == set(range(1, self.nsweeps + 1)):
+                cut_order = {cut: i for i, cut in enumerate(self.header["CutConfig"]["CutIndex"])}
+                if cut_order.keys() == numbers:
+                    self.radial.sort(key=lambda ray: cut_order[ray["ElevationNumber"]])
+                else:
+                    self.radial.sort(key=lambda ray: ray["ElevationNumber"])
+
         elevation_starts = [0]
         state_starts = [0]
         for idx in range(1, self.nrays):
@@ -183,13 +227,15 @@ class PABaseData(object):
         if int(starts[0]) != 0 or int(ends[-1]) != self.nrays - 1:
             raise ValueError("PA sweep boundaries do not cover the full radial sequence.")
 
-        for start, end in zip(starts, ends):
+        for cut, start, end in zip(self.header["CutConfig"]["CutIndex"], starts, ends):
             if int(end) < int(start):
                 raise ValueError("PA sweep contains a negative-length radial segment.")
             segment = self.radial[int(start): int(end) + 1]
             elevation_numbers = {int(radial["ElevationNumber"]) for radial in segment}
             if len(elevation_numbers) != 1:
                 raise ValueError("PA sweep contains multiple elevation numbers.")
+            if cut > 0 and cut not in elevation_numbers:
+                raise ValueError("PA CutIndex disagrees with radial ElevationNumber.")
             radial_numbers = np.array([int(radial["RadialNumber"]) for radial in segment], dtype=np.int32)
             if radial_numbers[0] != 1:
                 raise ValueError("PA sweep does not start at radial number 1.")
@@ -198,18 +244,26 @@ class PABaseData(object):
 
     def _parse_radial_single(self):
         radial_var = {}
+        size = self.MomentNum * dtype_PA.MomentHeaderBlockSize
         for _ in range(self.MomentNum):
             Mom_buf = _read_exact(self.fid, dtype_PA.MomentHeaderBlockSize, "PA moment header")
             Momheader, _ = _unpack_from_buf(Mom_buf, 0, dtype_PA.RadialData())
             data_len = _validate_count("PA moment length", Momheader['Length'], minimum=0, maximum=MAX_PA_MOMENT_DATA_BYTES)
+            size += data_len
+            if 0 < self.LengthOfData < size:
+                raise ValueError("PA LengthOfData is shorter than its moments.")
             Data_buf = _read_exact(self.fid, data_len, "PA moment payload")
             field_name = dtype_PA.flag2Product.get(int(Momheader['DataType']))
             if field_name is None:
                 continue
+            if field_name in radial_var and field_name not in ("Flag", "FLAG"):
+                raise ValueError(f"PA radial contains duplicate {field_name} moments.")
             # The PA standard marks codes below 5 as special values:
             # 0 below threshold, 1 range-folded, 2 not scanned, 3 unknown,
             # 4 reserved. These values must stay missing after decode.
             radial_var[field_name] = self._decode_moment_payload(Momheader, Data_buf)
+        if self.LengthOfData > size:
+            raise ValueError("PA LengthOfData is longer than its moments.")
         return radial_var
 
     def get_nyquist_velocity(self):
@@ -277,14 +331,9 @@ class PABaseData(object):
         获取经纬度高度，雷达频率
         :return:lat, lon, alt, frequency
         """
-        lat, lon, alt, frequency = self.header['SiteConfig']['Latitude'], self.header['SiteConfig']['Longitude'], \
-               self.header['SiteConfig']['Height'], self.header['SiteConfig']['Frequency'] / 1000.
-        if self.station_lon is not None:
-            lon = self.station_lon
-        if self.station_lat is not None:
-            lat = self.station_lat
-        if self.station_alt is not None:
-            alt = self.station_alt
+        site = self.header["SiteConfig"]
+        lat, lon, alt = _pa_site(site, self.station_lon, self.station_lat, self.station_alt)
+        frequency = site["Frequency"] / 1000. if site["Frequency"] > 0 else np.nan
         return lat, lon, alt, frequency
 
     def get_scan_type(self):
@@ -316,19 +365,39 @@ class PA2NRadar(object):
         self.sweep_start_ray_index = np.asarray(self.pa_reader.sweep_start_ray_index, dtype=np.int32)
         self.sweep_end_ray_index = np.asarray(self.pa_reader.sweep_end_ray_index, dtype=np.int32)
         self.rays_per_sweep = self.get_rays_per_sweep()
+        self._field_names = [
+            sorted({name for row in self.radial[start:end + 1] for name, v in row["fields"].items() if v.size})
+            for start, end in zip(self.sweep_start_ray_index, self.sweep_end_ray_index)
+        ]
+        self._has_doppler = [any(k in _PA_DOPPLER_FIELDS for k in names) for names in self._field_names]
         self.bins_per_sweep = self.get_nbins_per_sweep()
+        self._warned_zero_spacing = False
         self.range = self.get_range_per_radial(self.bins_per_sweep.max())
-        self.azimuth = self.get_azimuth()
-        self.elevation = self.get_elevation()
+        self._ranges = tuple(self._range_axis(i, n, self._has_doppler[i])
+                             for i, n in enumerate(self.bins_per_sweep))
+        self.azimuth = self._azimuth = self.get_azimuth()
+        self.elevation = self._elevation = self.get_elevation()
+        self._scan_time = self.pa_reader.get_scan_time()
         self.extended_fields = self._build_extended_fields()
         self.fields = self._get_fields()
         self.sitename = self.pa_reader.get_sitename()
 
-    @staticmethod
-    def _range_axis(resolution, length):
-        if resolution == 0:
-            return np.linspace(30, 30 * length, length)
-        return np.linspace(resolution, resolution * length, length)
+    def _range_axis(self, sweep, length, doppler):
+        cut = self.header["CutConfig"][sweep]
+        step = float(cut["DopplerResolution" if doppler else "LogResolution"])
+        if step == 0:
+            if not self._warned_zero_spacing:
+                warnings.warn(
+                    "PA gate spacing is zero. Assuming 30 m for affected fields. "
+                    "Verify the distance scale before using radar coordinates.",
+                    UserWarning, stacklevel=3,
+                )
+                self._warned_zero_spacing = True
+            step = 30.
+        if not np.isfinite(step) or step < 0:
+            raise ValueError("Invalid PA gate spacing.")
+        first = int(cut["StartRange"])
+        return (first if first > 0 else step) + np.arange(length, dtype=np.float64) * step
 
     @staticmethod
     def _pad_field_array(values, length):
@@ -342,32 +411,12 @@ class PA2NRadar(object):
 
 
     def get_nbins_per_sweep(self):
-        """
-        确定每个 sweep 的 aligned 距离库长度。
-        :return:
-        """
-        return np.array(
-            [
-                self._aligned_bins_for_sweep(int(start), int(end))
-                for start, end in zip(self.sweep_start_ray_index, self.sweep_end_ray_index)
-            ],
-            dtype=np.int32,
-        )
-
-    def _aligned_bins_for_sweep(self, start, end):
-        preferred_lengths = []
-        reflectivity_lengths = []
-        for iray in range(start, end + 1):
-            for field_name, values in self.radial[iray]["fields"].items():
-                if field_name in PA_REFLECTIVITY_FIELDS:
-                    reflectivity_lengths.append(values.size)
-                else:
-                    preferred_lengths.append(values.size)
-        if preferred_lengths:
-            return int(max(preferred_lengths))
-        if reflectivity_lengths:
-            return int(max(reflectivity_lengths))
-        return 0
+        """Number of gates on each sweep's aligned grid."""
+        return np.array([
+            max((v.size for row in self.radial[start:end + 1] for name, v in row["fields"].items()
+                 if not self._has_doppler[i] or name in _PA_DOPPLER_FIELDS), default=0)
+            for i, (start, end) in enumerate(zip(self.sweep_start_ray_index, self.sweep_end_ray_index))
+        ], dtype=np.int32)
 
     def get_rays_per_sweep(self):
         return self.sweep_end_ray_index - self.sweep_start_ray_index + 1
@@ -388,13 +437,8 @@ class PA2NRadar(object):
         return np.where(elevation>180, elevation-360, elevation)
 
     def get_scan_time(self):
-        """
-        获取每根径向的扫描时间
-        :return:(nRays)
-        """
-        return np.array(
-            [julian2date_SEC(int(radial["Seconds"]), int(radial["MicroSeconds"])) for radial in self.radial]
-        )
+        """Return the collection time of each ray in the bridge's sweep order."""
+        return self._scan_time.copy()
 
     def get_nyquist_velocity(self):
         """get nyquist vel per ray
@@ -422,7 +466,7 @@ class PA2NRadar(object):
         :param length:
         :return:
         """
-        return self._range_axis(self.header['CutConfig']['DopplerResolution'][0], length)
+        return self._range_axis(0, length, self._has_doppler[0])
 
     def get_dbz_range_per_radial(self, length):
         """
@@ -430,7 +474,7 @@ class PA2NRadar(object):
         :param length:
         :return:
         """
-        return self._range_axis(self.header['CutConfig']['LogResolution'][0], length)
+        return self._range_axis(0, length, False)
 
     def _get_fields(self):
         """将所有的field的数据提取出来"""
@@ -442,43 +486,38 @@ class PA2NRadar(object):
                 [self._field_row(radial["fields"], ikey, max_bins) for radial in self.radial],
                 dtype=np.float32,
             )
+        # Only copy gates at exactly coincident ranges. Never assign a value
+        # to a different slant range or interpolate unobserved gates.
+        mixed = False
+        for name, sweeps in self.extended_fields.items():
+            for i, native in sweeps.items():
+                cut = self.header["CutConfig"][i]
+                if (name in _PA_DOPPLER_FIELDS or not self._has_doppler[i] or
+                        cut["LogResolution"] == cut["DopplerResolution"]):
+                    continue
+                mixed = True
+                src = self._range_axis(i, native["data"].shape[1], False)
+                _, target, source = np.intersect1d(self._ranges[i], src, assume_unique=True, return_indices=True)
+                rows = fields[name][self.sweep_start_ray_index[i]:self.sweep_end_ray_index[i] + 1]
+                rows.fill(np.nan)
+                rows[:, target] = native["data"][:, source]
+        if mixed:
+            warnings.warn(
+                "PA log and Doppler gate spacings differ. The aligned grid keeps only coincident "
+                "gates. Use get_sweep_field(..., range_mode='native') for all source gates.",
+                UserWarning, stacklevel=3,
+            )
         return fields
 
     def _build_extended_fields(self):
-        """Collect native-range reflectivity for sweeps longer than the aligned grid."""
-        extended_sweeps = {}
-        scan_time = self.get_scan_time()
-        for sweep_idx, (start, end, aligned_bins) in enumerate(
-            zip(self.sweep_start_ray_index, self.sweep_end_ray_index, self.bins_per_sweep)
-        ):
-            native_bins = max(
-                (
-                    self.radial[iray]["fields"].get("dBZ", np.empty((0,), dtype=np.float32)).size
-                    for iray in range(start, end + 1)
-                ),
-                default=0,
-            )
-            if native_bins <= int(aligned_bins):
-                continue
+        """Keep native gates for fields not on the common range grid."""
+        def ranges(n, i, name):
+            doppler = name in _PA_DOPPLER_FIELDS
+            if n == self.bins_per_sweep[i] and doppler == self._has_doppler[i]:
+                return self._ranges[i]
+            return self._range_axis(i, n, doppler)
 
-            data = np.full((end - start + 1, native_bins), np.nan, dtype=np.float32)
-            for out_idx, iray in enumerate(range(start, end + 1)):
-                dat_ray = self.radial[iray]["fields"].get("dBZ")
-                if dat_ray is None or dat_ray.size == 0:
-                    continue
-                copy_len = min(dat_ray.size, native_bins)
-                data[out_idx, :copy_len] = dat_ray[:copy_len].astype(np.float32, copy=False)
-
-            extended_sweeps[sweep_idx] = {
-                "data": data,
-                "range": self.get_dbz_range_per_radial(native_bins).astype(np.float32, copy=False),
-                "time": np.asarray(scan_time[start:end + 1]),
-                "azimuth": np.asarray(self.azimuth[start:end + 1], dtype=np.float32),
-                "elevation": np.asarray(self.elevation[start:end + 1], dtype=np.float32),
-                "aligned_bins": int(aligned_bins),
-            }
-
-        return {"dBZ": extended_sweeps} if extended_sweeps else {}
+        return _native_fields(self, None, PA_VALID_CODE_MIN, ranges, self._field_names)
 
     def _field_row(self, dat_fields, key, length):
         """
@@ -508,18 +547,26 @@ class PA2NRadar(object):
             return self.header['CutConfig']['Elevation']
 
     def ToPRD(self, effective_earth_radius=None):
-        """将WSR98D数据转为PRD的数据格式"""
-        return PRD(fields=self.fields, scan_type=self.scan_type, time=self.get_scan_time(), \
-                          range=self.range, azimuth=self.azimuth, elevation=self.elevation, latitude=self.latitude, \
-                          longitude=self.longitude, altitude=self.altitude,
-                          sweep_start_ray_index=self.sweep_start_ray_index, \
-                          sweep_end_ray_index=self.sweep_end_ray_index, fixed_angle=self.get_fixed_angle(), \
-                          bins_per_sweep=self.bins_per_sweep, nyquist_velocity=self.get_NRadar_nyquist_speed(), \
-                          frequency=self.frequency, unambiguous_range=self.get_NRadar_unambiguous_range(), \
-                          nrays=self.nrays, nsweeps=self.nsweeps, sitename = self.sitename,
-                          pyart_radar=None, effective_earth_radius=effective_earth_radius,
-                          extended_fields=self.extended_fields,
-                          metadata={"original_container": "PA", "radar_name": "PA"})
+        """Convert a PA volume while retaining each cut's native gate spacing."""
+        times = self.get_scan_time()
+        ordered = np.all(times[1:] >= times[:-1])
+        blank = np.asarray([row["SpotBlank"] for row in self.radial], dtype=np.int32)
+        prd = PRD(fields=self.fields, scan_type=self.scan_type, time=times,
+                  range=self._ranges, azimuth=self.azimuth, elevation=self.elevation,
+                  latitude=self.latitude, longitude=self.longitude, altitude=self.altitude,
+                  sweep_start_ray_index=self.sweep_start_ray_index,
+                  sweep_end_ray_index=self.sweep_end_ray_index, fixed_angle=self.get_fixed_angle(),
+                  bins_per_sweep=self.bins_per_sweep, nyquist_velocity=self.get_NRadar_nyquist_speed(),
+                  frequency=self.frequency, unambiguous_range=self.get_NRadar_unambiguous_range(),
+                  nrays=self.nrays, nsweeps=self.nsweeps, sitename=self.sitename,
+                  pyart_radar=None, effective_earth_radius=effective_earth_radius,
+                  extended_fields=self.extended_fields, spot_blank=blank if np.any(blank) else None,
+                  metadata={"original_container": "PA", "radar_name": "PA",
+                            "ray_times_increase": "true" if ordered else "false"})
+        if not ordered:
+            prd.scan_info["start_time"].data[...] = times.min()
+            prd.scan_info["end_time"].data[...] = times.max()
+        return prd
 
     def to_pyart_radar(self, effective_earth_radius=None, **kwargs):
         """Export the decoded PA volume through the PRD Py-ART adapter."""
@@ -534,7 +581,7 @@ class PA2NRadar(object):
 
         # pulse width
         pulse_width = get_metadata('pulse_width')
-        pulse_width['data'] = np.array([self.header["BeamConfig"]['SubPulseBandWidth']/10**9,], dtype='float32')  # nanosec->sec
+        pulse_width['data'] = np.array([self.header["BeamConfig"]['SubPulseWidth']/10**9,], dtype='float32')  # nanosec->sec
         # assume that the parameters in the first ray represent the beam widths,
         # bandwidth and frequency in the entire volume
         wavelength_hz = self.frequency * 10 ** 9

@@ -21,16 +21,16 @@ class PAFormat(object):
         self.MomentHeaderBlockSize = 32
         self.flag2Product = {1:'dBT', 2:'dBZ', 3:'V', 4:'W', 5:'SQI', 6:'CPA', 7:'ZDR', 8:'LDR',\
                              9:'CC', 10:'PhiDP', 11:'KDP', 12:'CP', 13:'FLAG', 14:'HCL', 15:'CF',\
-                             16:'SNRH', 17:'SNRV', 18:'Flag', 19:"Flag", 20:'Flag',21:"Flag",\
-                             22:'Flag', 23:"Flag", 24:'Flag', 25:'Flag',26:"Flag", 27:'Flag', \
+                             16:'SNRH', 17:'SNRV', 18:'Flag', 19:"POTS", 20:'Flag',21:"COP",\
+                             22:'Flag', 23:"Flag", 24:'Flag', 25:'Flag',26:"VELSZ", 27:'DR', \
                              28:'Flag', 29:"Flag", 30:'Flag',31:'Flag', 32:"Zc", 33:'Vc', 34:'Wc',\
                              35:'ZDRc', 0:'Flag'}
         self.BaseDataHeader = dict(
         GenericHeaderBlock = (
             ('MagicWord', INT),  # 固定标志，用来指示雷达数据文件。
-            ('MajorVersion', SHORT),  # 主版本号
-            ('MinorVersion', SHORT),  # 次版本号
-            ('GenericType', INT),  # 文件类型 1-基数据文件 2-气象产品文件
+            ('MajorVersion', UINT16),  # 主版本号
+            ('MinorVersion', UINT16),  # 次版本号
+            ('GenericType', INT),  # 文件类型 16-相控阵天气雷达基数据
             ('ProductType', INT),  # 产品类型 文件类型1时无效
             ('Reserved01', '16s')  # 保留字段
         ),
@@ -42,10 +42,10 @@ class PAFormat(object):
             ('Height', INT),  # 天线馈源水平时海拔高度  meter
             ('Ground', INT),  # 雷达塔楼地面海拔高度  meter
             ('Frequency', FLOAT),  # 工作频率  Mhz
-            ('BeamWidthHori', FLOAT),  # 水平波束宽度 degree
-            ('BeamWidthVert', FLOAT),  # 垂直波束宽度 degree
+            ('AntennaType', INT),  # 天线类型
+            ('TRNumber', INT),  # 收发单元数量
             ('RDAVersion', INT),  # RDA版本号
-            ('RadarType', SHORT),  # 雷达类型 SA/SB/SC/SAD
+            ('RadarType', SHORT),  # 雷达类型 SPAR/SPARD、CPAR/CPARD、XPAR/XPARD
             ('Reserved02', '54s')  # 保留字段
         ),
         TaskConfigurationBlock = (
@@ -55,26 +55,26 @@ class PAFormat(object):
             ('ScanType', INT),  # 扫描任务类型 0 – 体扫 1–单层PPI 2 – 单层RHI 3 – 单层扇扫 4 – 扇体扫 5 – 多层RHI 6 – 手工扫描
             ('BeamNumber', INT),  # M
             ('CutNumber', INT),  # N
-            ('RayOrder', INT),  # 扫描层数 根据扫描任务类型确定的扫描层数
+            ('RayOrder', INT),  # 0-按采集时间 1-先方位后俯仰
             ('VolumeStartTime', LONG),  # 扫描开始时间 扫描开始时间为UTC标准时间计数,1970年1月1日0时为起始计数基准点 units:seconds
             ('Reserved03', '68s'),  # 保留字段
         ),
         BeamConfigurationBlock = np.dtype([
-            ('BeamIndex', 'i4'),  # 基数据仰角编号
-            ('BeamType', 'i4'),  # 对应的发射波束索引
-            ('SubPulseNumber', 'i4'),  # PPI模式的俯仰角
-            ('TxBeamDirection', 'f4'),  # 在本接收方向上，发射波束的增益
+            ('BeamIndex', 'i4'),  # 发射波束编号
+            ('BeamType', 'i4'),  # 发射波束类型
+            ('SubPulseNumber', 'i4'),  # 子脉冲数
+            ('TxBeamDirection', 'f4'),  # 发射波束中心俯仰角
             ('TxBeamWidthH', 'f4'),  #
             ('TxBeamWidthV', 'f4'),  #
             ('TxBeamGain', 'f4'),  #
-            ('Reserved00', '100V'),  # 处理模式     1-PPP 2-FFT
-            ('SubPulseStrategy', 'i4'),  # 基数据仰角编号
-            ('SubPulseModulation', 'i4'),  # 对应的发射波束索引
-            ('SubPulseFrequency', 'f4'),  # PPI模式的俯仰角
-            ('SubPulseBandWidth', 'f4'),  # 在本接收方向上，发射波束的增益
-            ('SubPulseWidth', 'i4'),  #
-            ('Reserved01', '492V'),  # 处理模式     1-PPP 2-FFT
-            ]),
+            ('Reserved00', '100V'),
+            ('SubPulseStrategy', 'i4'),  # 第一个子脉冲的策略
+            ('SubPulseModulation', 'i4'),
+            ('SubPulseFrequency', 'f4'),  # MHz
+            ('SubPulseBandWidth', 'f4'),  # MHz
+            ('SubPulseWidth', 'i4'),  # ns
+            ('Reserved01', '492V'),  # 其余子脉冲参数
+            ]).newbyteorder('<'),
         CutConfigurationBlock = np.dtype([
             ('CutIndex', 'i2'),  # 基数据仰角编号
             ('TxBeamIndex', 'i2'),  # 对应的发射波束索引
@@ -92,7 +92,7 @@ class PAFormat(object):
             ('UnfoldMode', 'i4'),  # 速度退模糊方法1 – 单PRF 2 –双PRF3:2模式 3 –双PRF4:3模式 4 –双PRF 5:4模式
             ('Azimuth', 'f4'),  # 方位角 degree
             ('StartAngle', 'f4'),  # 起始角度 degree
-            ('EndAngle', 'f4'),  # 起始角度 degree
+            ('EndAngle', 'f4'),  # 结束角度 degree
             ('AngleResolution', 'f4'),  # 角度分辨率 degree
             ('ScanSpeed', 'f4'),  # 扫描速度   degree/sec
             ('LogResolution', 'f4'),  # 强度分辨率 强度数据的距离分辨率 meter
@@ -116,20 +116,20 @@ class PAFormat(object):
             ('PMIThreshold', 'f4'),  # PMI门限
             ('DPLOGThreshold', 'f4'),  # DPLOG门限
             ('ThresholdsReserved', '4V'),  # 保留字段
-            ('dBTMask', 'i4'),  # dBT质控掩码 0应用 1未应用
+            ('dBTMask', 'i4'),  # dBT质控掩码 0未应用 1应用
             ('dBZMask', 'i4'),  # dBZ质控掩码
             ('Velocity', 'i4'),  # VEL质控掩码
             ('SpectrumWidthMask', 'i4'),  # SW质控掩码
             ('ZDRMask', 'i4'),  # ZDR质控掩码
             ('MaskResvered', '12V'),  # 保留
             ('ScanSync', '4V'),  # 扫描同步标志   用于多部雷达同步
-            ('Direction', 'i4'),  # 天线运行方向 ppi有效 0顺时针 1逆时针
+            ('Direction', 'i4'),  # 天线运行方向 ppi有效 1顺时针 2逆时针
             ('GroundClutterClassifierType', 'i2'),  # 地物杂波图类型
             ('GroundClutterFilterType', 'i2'),  # 地物滤波类型
             ('GroundClutterFilterNotchWidth', 'i2'),  # 地物滤波宽度
             ('GroundClutterFilterWindow', 'i2'),  # 滤波窗口类型
             ('Reserved', '44V')  # 保留
-        ])
+        ]).newbyteorder('<')
         )
     def RadialHeader(self):
         RadialHeaderBlock = (
@@ -141,13 +141,13 @@ class PAFormat(object):
             ('Azimuth', FLOAT),  # 方位角  degree
             ('Elevation', FLOAT),  # 仰角   degree
             ('Seconds', LONG),  # 径向数据采集时间 UTC 从19700101 00：00开始 秒
-            ('MicroSeconds', INT),  # 径向数据采集时间除去秒后留下的毫秒数
+            ('MicroSeconds', INT),  # 径向数据采集时间除去秒后留下的微秒数
             ('LengthOfData', INT),  # 本径向数据块的长度
             ('MomentNumber', INT),  # 径向数据类别数量
             ('ScanBeamIndex', SHORT),  # 波束编号
             ('HorizontalEstimatedNoise', SHORT),  # 径向的水平通道估计噪声
-            ('VerticalEstimatedNoise', SHORT),  # 径向数据类别数量
-            ('PRFFLAG', UINT32),  # 波束编号
+            ('VerticalEstimatedNoise', SHORT),  # 径向的垂直通道估计噪声
+            ('PRFFLAG', UINT32),  # 重频标志
             ('Reserved04', '70s'),  # 保留
         )
         return RadialHeaderBlock

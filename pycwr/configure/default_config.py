@@ -338,15 +338,13 @@ DEFAULT_METADATA = {
         'units': 'ratio',
         'standard_name': 'clutter_phase_alignment',
         'long_name': 'clutter phase alignment',
-        'valid_max': 0,
-        'valid_min': 1,
+        'valid_max': 1.0,
+        'valid_min': 0.0,
         'coordinates': 'elevation azimuth range'},
     "beam_width":{
         'units': 'degrees',
-        'standard_name': 'clutter_phase_alignment',
-        'long_name': 'Antenna beam width polarization',
-        'valid_max': 0,
-        'valid_min': 5,
+        'long_name': 'Nominal angular spacing for a full azimuth sweep',
+        'comment': 'Estimated as 360 degrees divided by rays per sweep. The antenna beam width may differ.',
         'coordinates': 'sweep'},
 }
 
@@ -383,6 +381,20 @@ CINRAD_field_mapping = {
     'SNRV': "vertical_signal_noise_ratio",
     'ZDRc': "corrected_differential_reflectivity"
 }
+
+
+def _moment_metadata(name):
+    """Copy field attributes without treating nominal limits as missing-data rules."""
+    key = CINRAD_field_mapping.get(name, name)
+    attrs = DEFAULT_METADATA.get(key, {}).copy()
+    # NetCDF readers mask real observations and QC results outside these limits.
+    if key in ("reflectivity", "total_power", "cross_correlation_ratio",
+               "differential_reflectivity", "corrected_differential_reflectivity",
+               "specific_differential_phase", "corrected_specific_differential_phase"):
+        attrs.pop("valid_min", None)
+        attrs.pop("valid_max", None)
+    return attrs
+
 
 CINRAD_COLORMAP = {
     "reflectivity": 'CN_ref',

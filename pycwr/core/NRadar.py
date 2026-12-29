@@ -10,7 +10,7 @@ import numpy as np
 import xarray as xr
 import pyproj
 from .._parallel import worker_count
-from ..configure.default_config import DEFAULT_METADATA, CINRAD_field_mapping
+from ..configure.default_config import DEFAULT_METADATA, CINRAD_field_mapping, _moment_metadata
 from ..core.RadarProduct import PRODUCT_REFERENCE_NOTES, derive_et, derive_vil
 from ..core.transforms import  antenna_to_cartesian_cwr, cartesian_to_geographic_aeqd,\
     antenna_vectors_to_cartesian_cwr, antenna_vectors_to_cartesian_rhi, cartesian_to_antenna_cwr,\
@@ -193,10 +193,10 @@ class PRD(object):
         field_attrs = {}
         for name in (fields[0] if per_sweep else fields):
             mapped = CINRAD_field_mapping.get(name, name)
-            field_attrs[name] = DEFAULT_METADATA.get(mapped, {
+            field_attrs[name] = _moment_metadata(name) or {
                 "units": "unknown", "standard_name": mapped, "long_name": mapped,
                 "coordinates": "elevation azimuth range",
-            })
+            }
         self.fields = []
         sections = [(slice(start, stop + 1), bins_per_sweep[idx])
                     for idx, (start, stop) in enumerate(zip(sweep_start_ray_index, sweep_end_ray_index))]

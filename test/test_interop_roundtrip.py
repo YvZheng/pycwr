@@ -18,6 +18,43 @@ def dualpol_volume():
 
 
 class InteropTests(unittest.TestCase):
+    def test_scan_metadata_has_ordered_limits_and_describes_nominal_spacing(self):
+        from pycwr.configure.default_config import DEFAULT_METADATA
+
+        for name, attrs in DEFAULT_METADATA.items():
+            if "valid_min" in attrs and "valid_max" in attrs:
+                self.assertLess(attrs["valid_min"], attrs["valid_max"], name)
+        radar = make_radar()
+        width = radar.scan_info.beam_width
+        self.assertNotEqual(width.attrs.get("standard_name"), "clutter_phase_alignment")
+        np.testing.assert_allclose(width, 360. / radar.scan_info.rays_per_sweep)
+
+    @unittest.skipUnless(importlib.util.find_spec("netCDF4"), "requires netCDF4")
+    def test_sweep_qc_and_scan_info_remain_visible_to_netcdf_readers(self):
+        from netCDF4 import Dataset
+
+        radar = dualpol_volume()
+        sweep = radar.fields[0]
+        sweep.dBZ.values[0, 0] = -31.5
+        sweep.ZDR.values[0, 0] = -3.
+        sweep.KDP.values[0, 0] = 11.3
+        sweep.ZDR.values[2] = 8.1
+        sweep.KDP.values[2] = 6.
+        qc = radar.apply_dualpol_qc(band="X", inplace=False).fields[0]
+        self.assertGreater(float(qc.ZDRc.max()), 8.)
+        self.assertGreater(float(qc.KDPc.max()), 5.)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "radar.nc"
+            for dataset, names in ((radar.scan_info, ("beam_width",)),
+                                   (sweep, ("dBZ", "ZDR", "KDP", "CC")),
+                                   (qc, ("ZDRc", "KDPc"))):
+                dataset.to_netcdf(path, engine="netcdf4")
+                with Dataset(path) as nc:
+                    for name in names:
+                        with self.subTest(name=name):
+                            actual = np.ma.filled(nc[name][:], np.nan)
+                            np.testing.assert_equal(actual, dataset[name].values)
+
     def test_frequency_and_range_units(self):
         radar = make_radar()
         params = radar.to_pyart_radar(use_external=False).instrument_parameters

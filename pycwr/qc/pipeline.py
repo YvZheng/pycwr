@@ -8,7 +8,7 @@ import copy
 import numpy as np
 import xarray as xr
 
-from ..configure.default_config import CINRAD_field_mapping, DEFAULT_METADATA
+from ..configure.default_config import _moment_metadata
 from .attenuation import correct_attenuation_kdp, resolve_kdp_coefficients
 from .polarimetric import (
     QC_REFERENCE_NOTES,
@@ -25,14 +25,6 @@ def _empty_like(reference):
     return np.full_like(np.asanyarray(reference, dtype=float), np.nan, dtype=float)
 
 
-def _field_metadata(field_name):
-    if field_name in CINRAD_field_mapping:
-        metadata_key = CINRAD_field_mapping[field_name]
-        if metadata_key in DEFAULT_METADATA:
-            return dict(DEFAULT_METADATA[metadata_key])
-    return {}
-
-
 def _build_data_array(template, values, field_name):
     data_array = xr.DataArray(
         np.asanyarray(values),
@@ -40,7 +32,7 @@ def _build_data_array(template, values, field_name):
         coords=template.coords,
         name=field_name,
     )
-    data_array.attrs = _field_metadata(field_name)
+    data_array.attrs = _moment_metadata(field_name)
     return data_array
 
 

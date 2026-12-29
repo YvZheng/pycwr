@@ -463,7 +463,7 @@ def radar_format(filename):
     fh = _prepare_for_read(filename)
     with _reader_stream(filename, fh):
         flag = fh.read(28)
-        if flag[:4] == b'AR2V':
+        if flag.startswith((b'AR2V', b'ARCHIVE2')):
             return "NEXRAD_LEVEL2"
         # PA files share the RSTM prefix with WSR98D, but carry a distinct
         # generic type marker at bytes 8:12.

@@ -16,7 +16,8 @@ from ._volume import (
 )
 from ._wsr98d import (
     MAX_WSR98D_MOMENTS_PER_RADIAL, MAX_WSR98D_SWEEPS, WSR98D_MAX_DECODED_PAYLOAD_BYTES,
-    DOPPLER_FIELDS, _WSR98D_RADIAL_HEADER_STRUCT, _unpack_moment, range_geometry,
+    DOPPLER_FIELDS, _WSR98D_MOMENT_HEADER_STRUCT, _WSR98D_RADIAL_HEADER_STRUCT,
+    _unpack_moment, range_geometry,
 )
 from .util import (
     _DecodedVolume, _byte_moment_table, _prepare_for_read, _read_all, _read_exact, _unpack_from_buf, _validate_count,
@@ -27,7 +28,7 @@ from .util import (
 def read_array(filename, field="dBZ", sweep=0, max_range_km=None, *, dtype="float32"):
     """Read one physical sweep as a (ray, gate) array of calibrated values.
 
-    Supports standard WSR-98D PPI and fixed-record SAB files. Sweep numbers
+    Supports WSR-98D PPI (including NADPA XAD) and fixed-record SAB files. Sweep numbers
     are zero-based *file* indices. Split reflectivity and velocity sweeps stay
     separate. No alignment, projection or station lookup is performed.
     Missing gates are NaN. Only the prefix through the selected sweep needs
@@ -196,6 +197,12 @@ def _sab_sweeps(fh, selected, limit_cm, dtype, sweep, prefix):
 
 _WSR_FIELDS = frozenset(dtype_98D.flag2Product.values()) - {"Flag"}
 
+# NADPA XAD writes the ray length in gates plus header bytes, even though
+# each individual moment correctly reports its length in bytes.
+_NADPA_TYPES = (1, 2, 3, 4, 7, 9, 10, 11, 16, 14, 23)
+_NADPA_GATES = 14400
+_NADPA_LENGTH = len(_NADPA_TYPES) * (32 + _NADPA_GATES)
+
 
 def _wsr_gate_limit(limit_cm, cut, doppler):
     start, step = range_geometry(cut, doppler)
@@ -252,6 +259,8 @@ def _wsr_sweeps(fh, selected, limit_cm, dtype, sweep):
                 if sweep is None and total != len(data):
                     raise ValueError("WSR98D radial payload contains trailing data")
                 return
+    nadpa = False
+    volume_limit = WSR98D_MAX_DECODED_PAYLOAD_BYTES
     for index in range(first, n):
         cut = cuts[index]
         collect = sweep is None or index == sweep
@@ -266,17 +275,34 @@ def _wsr_sweeps(fh, selected, limit_cm, dtype, sweep):
                 raise ValueError("Invalid WSR98D sweep boundary")
             _validate_count("WSR98D MomentNumber", count, 0, MAX_WSR98D_MOMENTS_PER_RADIAL)
             _validate_count("WSR98D LengthOfData", size, count * dtype_98D.MomentHeaderBlockSize, max_bytes)
+            prefix = b""
+            if (not total and fixed[16:24] == b"NADPA\0\0\0" and n <= 12
+                    and size == _NADPA_LENGTH and count == len(_NADPA_TYPES)):
+                prefix = _read_exact(fh, _WSR98D_MOMENT_HEADER_STRUCT.size, "WSR98D first moment")
+                kind, _, _, width, _, length, _ = _WSR98D_MOMENT_HEADER_STRUCT.unpack(prefix)
+                nadpa = (kind, width, length) == (_NADPA_TYPES[0], 2, 2 * _NADPA_GATES)
+                if nadpa:
+                    # Only this bounded streaming layout may exceed the volume limit.
+                    volume_limit = n * 400 * (header.size + size + count * _NADPA_GATES)
+            if nadpa:
+                if ray >= 400 or size != _NADPA_LENGTH or count != len(_NADPA_TYPES):
+                    raise ValueError("Invalid NADPA XAD ray layout")
+                size += count * _NADPA_GATES
             sweep_bytes += size
             if sweep_bytes > max_bytes:
                 raise ValueError("WSR98D sweep exceeds maximum allowed size")
             total += header.size + size
-            if total > WSR98D_MAX_DECODED_PAYLOAD_BYTES or ray >= 65536:
+            if total > volume_limit or ray >= 65536:
                 raise ValueError("WSR98D radial payload exceeds supported limits")
-            payload = _read_exact(fh, size, "WSR98D ray payload")
+            payload = prefix + _read_exact(fh, size - len(prefix), "WSR98D ray payload")
             pos = 0
             seen = set()
-            for _ in range(count):
+            for moment in range(count):
+                start = pos
                 name, scale, offset, width, begin, pos = _unpack_moment(payload, pos)
+                if nadpa and (width != 2 or pos - begin != 2 * _NADPA_GATES
+                              or int.from_bytes(payload[start:start + 4], "little") != _NADPA_TYPES[moment]):
+                    raise ValueError("Invalid NADPA XAD moment layout")
                 if name not in _WSR_FIELDS:
                     continue
                 if name in seen:

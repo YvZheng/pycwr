@@ -19,7 +19,7 @@ jobs:
       MPLBACKEND: Agg
       PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
       PYART_QUIET: "1"
-      CORE_ONLY: ${{ matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.python-version == '3.15' }}
+      CORE_ONLY: ${{ matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || (matrix.python-version == '3.15' && matrix.os != 'ubuntu-24.04') }}
     defaults:
       run:
         shell: bash
@@ -68,6 +68,12 @@ jobs:
 
       - name: Build source and wheel distributions
         run: python -m build
+
+      - name: Install HDF5 headers for the Python 3.15 h5py source build
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.15'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhdf5-dev
 
       - name: Install wheel with its declared dependencies
         run: |

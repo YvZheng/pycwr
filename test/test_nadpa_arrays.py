@@ -61,4 +61,3 @@ class NadpaArrayTests(unittest.TestCase):
         data = bytearray(wsr98d_fixture())
         data[32:40] = b"NADPA\0\0\0"
         self.assertEqual(read_array(io.BytesIO(data)).shape, (2, 4))
-

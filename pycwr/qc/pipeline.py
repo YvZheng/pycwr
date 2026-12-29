@@ -8,7 +8,7 @@ import copy
 import numpy as np
 import xarray as xr
 
-from ..configure.default_config import CINRAD_field_mapping, DEFAULT_METADATA
+from ..configure.default_config import _moment_metadata
 from .attenuation import correct_attenuation_kdp, resolve_kdp_coefficients
 from .polarimetric import (
     QC_REFERENCE_NOTES,
@@ -25,14 +25,6 @@ def _empty_like(reference):
     return np.full_like(np.asanyarray(reference, dtype=float), np.nan, dtype=float)
 
 
-def _field_metadata(field_name):
-    if field_name in CINRAD_field_mapping:
-        metadata_key = CINRAD_field_mapping[field_name]
-        if metadata_key in DEFAULT_METADATA:
-            return dict(DEFAULT_METADATA[metadata_key])
-    return {}
-
-
 def _build_data_array(template, values, field_name):
     data_array = xr.DataArray(
         np.asanyarray(values),
@@ -40,7 +32,7 @@ def _build_data_array(template, values, field_name):
         coords=template.coords,
         name=field_name,
     )
-    data_array.attrs = _field_metadata(field_name)
+    data_array.attrs = _moment_metadata(field_name)
     return data_array
 
 
@@ -164,6 +156,9 @@ def apply_dualpol_qc(
 ):
     """
     Apply the dual-polarization QC chain to selected sweeps of a PRD object.
+
+    QC results use the aligned sweep grid. Recomputing a field replaces its
+    earlier native-range version only on the sweeps processed here.
     """
     target = prd if inplace else copy.deepcopy(prd)
     if sweeps is None:
@@ -200,22 +195,18 @@ def apply_dualpol_qc(
             clear_air_max_snr=clear_air_max_snr,
         )
 
-        dataset["Zc"] = _build_data_array(reference_field, results["ref_corrected"], "Zc")
-        dataset["PIA"] = _build_data_array(reference_field, results["pia"], "PIA")
-        dataset["PhiDP_smooth"] = _build_data_array(reference_field, results["phidp_smooth"], "PhiDP_smooth")
-        dataset["PhiDP_texture"] = _build_data_array(reference_field, results["phidp_texture"], "PhiDP_texture")
-        dataset["KDPc"] = _build_data_array(reference_field, results["kdp_used"], "KDPc")
-        dataset["METEO_MASK"] = _build_data_array(reference_field, results["meteo_mask"], "METEO_MASK")
-        dataset["CLEAR_AIR_MASK"] = _build_data_array(reference_field, results["clear_air_mask"], "CLEAR_AIR_MASK")
-        dataset["QC_MASK"] = _build_data_array(reference_field, results["qc_mask"], "QC_MASK")
-
-        if "ZDR" in dataset:
-            zdr_template = dataset["ZDR"]
-        else:
-            zdr_template = reference_field
-        dataset["ZDRc"] = _build_data_array(zdr_template, results["zdr_corrected"], "ZDRc")
-        dataset["PIA_ZDR"] = _build_data_array(zdr_template, results["pia_zdr"], "PIA_ZDR")
-
-    if hasattr(target, "_invalidate_cached_views"):
-        target._invalidate_cached_views()
+        zdr_template = dataset.get("ZDR", reference_field)
+        outputs = (
+            ("Zc", "ref_corrected"), ("PIA", "pia"),
+            ("PhiDP_smooth", "phidp_smooth"), ("PhiDP_texture", "phidp_texture"),
+            ("KDPc", "kdp_used"), ("METEO_MASK", "meteo_mask"),
+            ("CLEAR_AIR_MASK", "clear_air_mask"), ("QC_MASK", "qc_mask"),
+            ("ZDRc", "zdr_corrected"), ("PIA_ZDR", "pia_zdr"),
+        )
+        for name, result_key in outputs:
+            template = zdr_template if name in ("ZDRc", "PIA_ZDR") else reference_field
+            dataset[name] = _build_data_array(template, results[result_key], name)
+        # A subsequent sweep can fail validation during an in-place update.
+        if hasattr(target, "_invalidate_cached_views"):
+            target._invalidate_cached_views(sweep=sweep, replaced_fields=(name for name, _ in outputs))
     return target

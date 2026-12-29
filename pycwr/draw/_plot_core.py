@@ -1,25 +1,30 @@
 from dataclasses import dataclass, field
 from importlib import import_module
 import math
+import warnings
 from typing import Any, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.axes import Axes
-from matplotlib.colors import BoundaryNorm, ListedColormap, Normalize
+from matplotlib.colors import BoundaryNorm, Normalize
 from matplotlib.ticker import MaxNLocator, MultipleLocator
 
+from .colors import (
+    _GateBoundaryNorm, _GateNormalize, _RadarColormap, _active_gate_mask,
+    _rgba, _with_extremes, get_color_scale,
+)
+from ..configure._color_tables import NAME_MAP
 from ..configure.default_config import (
     CINRAD_COLORMAP,
     CINRAD_field_bins,
     CINRAD_field_mapping,
     CINRAD_field_normvar,
     DEFAULT_METADATA,
-    HYDROMETEOR_CLASS_COLORS,
-    HYDROMETEOR_CLASS_SHORT_LABELS_ZH,
 )
 from ..core.transforms import (
+    antenna_to_cartesian_cwr,
     antenna_vectors_to_cartesian_cwr,
     cartesian_to_geographic_aeqd,
     geographic_to_cartesian_aeqd,
@@ -60,6 +65,7 @@ class PlotStyle:
     norm: Any = None
     continuous: bool = False
     colorbar: ColorbarOptions = field(default_factory=ColorbarOptions)
+    gate_flags: Optional[dict] = None
 
 
 @dataclass
@@ -87,6 +93,7 @@ class MapOptions:
     add_province_outline: bool = True
     province_linewidth: float = 0.5
     province_alpha: float = 0.8
+    province_color: Optional[str] = None
 
 
 def require_mpl_axes(ax):
@@ -113,7 +120,8 @@ def as_numpy(value):
     if hasattr(value, "values"):
         value = value.values
     if np.ma.isMaskedArray(value):
-        return np.ma.asarray(value, dtype=np.float64).filled(np.nan)
+        dtype = value.dtype if value.dtype.kind == "f" else np.float64
+        return np.ma.asarray(value, dtype=dtype).filled(np.nan)
     return np.asarray(value)
 
 
@@ -165,10 +173,48 @@ def default_colorbar_label(field_key):
     return metadata_name
 
 
+def _sweep_timestamp(radar, sweep_index):
+    return pd.to_datetime(radar.fields[sweep_index].time[0].item()).strftime("UTC %Y-%m-%d %H:%M:%S")
+
+
 def default_sweep_title(radar, sweep_index):
-    timestamp = pd.to_datetime(radar.fields[sweep_index].time[0].item()).strftime("UTC %Y-%m-%d %H:%M:%S")
+    timestamp = _sweep_timestamp(radar, sweep_index)
     fixed_angle = float(as_scalar(radar.scan_info.fixed_angle[sweep_index]))
+    if as_scalar(getattr(radar.scan_info, "scan_type", None)) == "rhi":
+        return "%s RHI at %.1f deg azimuth" % (timestamp, fixed_angle)
     return "%s Elevation: %.1f deg" % (timestamp, fixed_angle)
+
+
+def section_source_sweep(section):
+    """Use the chosen native RHI for field metadata, colour and acquisition time."""
+    if section.attrs.get("scan_type") == "rhi" and "source_sweep" in section:
+        return int(section.source_sweep.values[0])
+    return 0
+
+
+def _rhi_plot_data(radar, azimuth, requested, range_mode):
+    """Use the extracted field for styling and disclose a fallback to another moment."""
+    section = radar.extract_rhi(azimuth=azimuth, field_name=requested, range_mode=range_mode)
+    actual = section.attrs["field_name"]
+    if requested not in (actual, CINRAD_field_mapping.get(actual)):
+        warnings.warn(
+            f"RHI requested field {requested!r} is unavailable. Plotting {actual!r} instead.",
+            UserWarning, stacklevel=3,
+        )
+    sweep = section_source_sweep(section)
+    field, key = resolve_field_data(radar, sweep, actual, range_mode=range_mode)
+    return section, sweep, field, key
+
+
+def default_section_title(radar, section):
+    """Describe the whole vertical section and its target azimuth, if specified."""
+    timestamp = _sweep_timestamp(radar, section_source_sweep(section))
+    if section.attrs.get("section_type") == "rhi":
+        angle = section.attrs.get("target_azimuth")
+        if angle is None:
+            return "%s RHI" % timestamp
+        return "%s RHI at %.1f deg azimuth" % (timestamp, angle)
+    return "%s Vertical section" % timestamp
 
 
 def resolve_field_range(radar, sweep_index, field_key, field_data, value_range=None):
@@ -176,7 +222,7 @@ def resolve_field_range(radar, sweep_index, field_key, field_data, value_range=N
         vmin, vmax = value_range
     else:
         metadata_name = resolve_field_metadata_name(field_key)
-        if field_key == "V":
+        if field_key == "V" and radar is not None:
             vmax = float(as_scalar(radar.scan_info.nyquist_velocity[sweep_index]))
             vmin = -1.0 * vmax
         else:
@@ -198,6 +244,54 @@ def resolve_field_range(radar, sweep_index, field_key, field_data, value_range=N
     return float(vmin), float(vmax)
 
 
+def color_options(kwargs):
+    """Separate radar colour options from Matplotlib artist keywords."""
+    names = ("missing_color", "under_color", "folded_color", "reflectivity_mode", "velocity_mode", "hcl_mode")
+    return {name: kwargs.pop(name) for name in names if name in kwargs}
+
+
+def _reflectivity_mode(radar, sweep):
+    metadata = getattr(radar, "metadata", {})
+    cuts = metadata.get("sab_cuts", ())
+    if cuts and cuts[sweep].get("VcpNumber") in (31, 32):
+        return "clear_air"
+    task = str(metadata.get("task_name", "")).strip().upper().replace(" ", "")
+    return "clear_air" if task in ("VCP31", "VCP32") else "precipitation"
+
+
+def _gate_flags(cmap, radar, sweep, field_key, data, range_mode):
+    """Attach only source flags on this mesh and avoid decoding invisible masks."""
+    if sweep < 0:
+        sweep += len(radar.fields)
+    masks = {}
+    flags = getattr(radar, "gate_flags", {})
+    for code in (0, 1):
+        if code == 0 and np.array_equal(cmap(-1), cmap(np.nan)):
+            continue
+        if sweep in flags.get(code, {}).get(field_key, {}):
+            mask = radar.get_gate_mask(sweep, field_key, code, range_mode)
+            # The viewer may display just the first N range gates.
+            masks[code] = mask[:, :data.shape[1]]
+    return masks
+
+
+def custom_gate_colors(style, radar, sweep, field_key, data, range_mode, source_gates, options):
+    """Apply source flags to user palettes without changing finite-value limits."""
+    # A user-selected palette with no gate options keeps its original
+    # treatment of masked data, including a user-defined bad colour.
+    if not any(k in options for k in ("missing_color", "under_color", "folded_color")):
+        return style
+    original = _resolve_matplotlib_cmap(style.cmap)
+    style.cmap = _with_extremes(
+        _RadarColormap(original(np.arange(original.N)), name=original.name),
+        bad=_rgba(options.get("missing_color", original(np.nan))),
+        under=_rgba(options.get("under_color", "white")),
+        over=_rgba(options.get("folded_color", "#7c007c")),
+    )
+    style.gate_flags = _gate_flags(style.cmap, radar, sweep, field_key, data, range_mode) if source_gates else {}
+    return style
+
+
 def resolve_field_style(
     radar,
     sweep_index,
@@ -213,24 +307,51 @@ def resolve_field_style(
     colorbar_ticklabels=None,
     colorbar_label=None,
     colorbar_cax=None,
+    *,
+    source_gates=False,
+    range_mode=None,
+    reflectivity_mode=None,
+    **scale_options,
 ):
     metadata_name = resolve_field_metadata_name(field_key)
-    if field_key == "HCL" or metadata_name == "hydro_class":
-        tick_values = list(range(1, len(HYDROMETEOR_CLASS_SHORT_LABELS_ZH) + 1))
+    table = NAME_MAP.get(str(field_key).casefold())
+    if table == "hcl" or (table and cmap is None and value_range is None and bins is None and not continuous):
+        mode = _reflectivity_mode(radar, sweep_index) if reflectivity_mode is None else reflectivity_mode
+        scale = get_color_scale(field_key, reflectivity_mode=mode, **scale_options)
+        palette = scale.cmap
+        if cmap is not None:
+            # HCL is categorical even when a user supplies another palette.
+            original = _resolve_matplotlib_cmap(cmap)
+            palette = _with_extremes(
+                _RadarColormap(original(np.linspace(0, 1, palette.N)), name=original.name),
+                bad=palette(np.nan), under=palette(-1), over=palette(palette.N),
+            )
+        if source_gates:
+            scale.norm.flags = _gate_flags(palette, radar, sweep_index, field_key, field_data, range_mode)
+            source = getattr(radar, "metadata", {}).get("original_container")
+            scale.norm.source_float32 = source in ("WSR98D", "CINRAD/SAB")
+        elif radar is None and hasattr(field_data, "coords"):
+            scale.norm.source_float32 = True
+        ticks = scale.ticks if colorbar_ticks is None else colorbar_ticks
+        labels = colorbar_ticklabels
+        if labels is None and colorbar_ticks is None:
+            labels = scale.ticklabels
+        if colorbar_label is None:
+            colorbar_label = str(field_key)
+            if scale.units and scale.units != colorbar_label:
+                colorbar_label += f" ({scale.units})"
+            if scale.name == "velocity" and scale.norm.signed:
+                colorbar_label += "  ·  pycwr (− toward, + away)"
+            elif scale.name == "hcl":
+                colorbar_label = default_colorbar_label(field_key)
         return PlotStyle(
-            cmap=cmap if cmap is not None else ListedColormap(list(HYDROMETEOR_CLASS_COLORS), name="pycwr_hcl"),
-            levels=np.arange(0.5, len(HYDROMETEOR_CLASS_SHORT_LABELS_ZH) + 1.5, 1.0),
-            continuous=False,
+            cmap=palette, norm=scale.norm, value_range=(scale.norm.vmin, scale.norm.vmax),
             colorbar=ColorbarOptions(
-                visible=colorbar_visible,
-                orientation=colorbar_orientation,
-                label=colorbar_label if colorbar_label is not None else default_colorbar_label(field_key),
-                ticks=colorbar_ticks if colorbar_ticks is not None else tick_values,
-                ticklabels=colorbar_ticklabels if colorbar_ticklabels is not None else list(HYDROMETEOR_CLASS_SHORT_LABELS_ZH),
-                cax=colorbar_cax,
+                visible=colorbar_visible, orientation=colorbar_orientation, cax=colorbar_cax,
+                label=colorbar_label, ticks=ticks, ticklabels=labels,
             ),
         )
-    return PlotStyle(
+    style = PlotStyle(
         cmap=cmap if cmap is not None else CINRAD_COLORMAP.get(metadata_name, "viridis"),
         value_range=resolve_field_range(radar, sweep_index, field_key, field_data, value_range=value_range),
         bins=bins if bins is not None else CINRAD_field_bins.get(metadata_name, 16),
@@ -243,6 +364,38 @@ def resolve_field_style(
             ticklabels=colorbar_ticklabels,
             cax=colorbar_cax,
         ),
+    )
+    return custom_gate_colors(style, radar, sweep_index, field_key, field_data, range_mode, source_gates, scale_options)
+
+
+def array_field_name(data, kwargs):
+    """Prefer an explicit field, then a name shared by all xarray panels."""
+    if "field_name" in kwargs:
+        return kwargs.pop("field_name")
+    name = getattr(data, "name", None)
+    if isinstance(data, (list, tuple)) and data:
+        name = getattr(data[0], "name", None)
+        if name is not None and any(getattr(panel, "name", None) != name for panel in data):
+            return "dBZ"
+    return name if str(name).casefold() in NAME_MAP else "dBZ"
+
+
+def array_style(data, cmap, normvar, bins, continuous, orientation, label, cax, kwargs):
+    """Style legacy array input, preserving explicit palettes and ranges."""
+    field_key = array_field_name(data, kwargs)
+    options = color_options(kwargs)
+    if (NAME_MAP.get(str(field_key).casefold()) == "hcl"
+            or (not continuous and cmap is None and normvar is None and bins in (None, 16))):
+        return resolve_field_style(
+            None, 0, field_key, data, cmap=cmap, colorbar_orientation=orientation,
+            colorbar_label=label, colorbar_cax=cax, **options,
+        )
+    cmap = cmap or "viridis"
+    if "missing_color" in options:
+        cmap = _with_extremes(_resolve_matplotlib_cmap(cmap), bad=_rgba(options["missing_color"]))
+    return PlotStyle(
+        cmap=cmap, value_range=normvar, bins=bins, continuous=continuous,
+        colorbar=ColorbarOptions(orientation=orientation, label=label, cax=cax),
     )
 
 
@@ -292,27 +445,25 @@ def _resolve_matplotlib_cmap(cmap_spec):
 def build_colormap(style, data=None):
     style = normalize_style(style, data=data)
     cmap = _resolve_matplotlib_cmap(style.cmap)
-    if style.levels is not None:
-        levels = np.asarray(style.levels, dtype=float)
-        norm = BoundaryNorm(levels, ncolors=cmap.N, clip=True)
-        ticks = list(style.colorbar.ticks) if style.colorbar.ticks is not None else levels
-        ticklabels = style.colorbar.ticklabels if style.colorbar.ticklabels is not None else _format_ticks(ticks)
-        return cmap, norm, ticks, ticklabels
-    if style.norm is not None:
-        ticks = list(style.colorbar.ticks) if style.colorbar.ticks is not None else None
-        ticklabels = style.colorbar.ticklabels
-        return cmap, style.norm, ticks, ticklabels
-    vmin, vmax = style.value_range
-    if style.continuous:
-        norm = Normalize(vmin=vmin, vmax=vmax, clip=True)
-        ticks = list(style.colorbar.ticks) if style.colorbar.ticks is not None else None
-        ticklabels = style.colorbar.ticklabels
-        return cmap, norm, ticks, ticklabels
-    levels = MaxNLocator(nbins=style.bins).tick_values(vmin, vmax)
-    norm = BoundaryNorm(levels, ncolors=cmap.N, clip=True)
-    ticks = list(style.colorbar.ticks) if style.colorbar.ticks is not None else levels
-    ticklabels = style.colorbar.ticklabels if style.colorbar.ticklabels is not None else _format_ticks(ticks)
-    return cmap, norm, ticks, ticklabels
+    ticks = list(style.colorbar.ticks) if style.colorbar.ticks is not None else None
+    labels = style.colorbar.ticklabels
+    if style.levels is None and style.norm is not None:
+        norm = style.norm
+    elif style.levels is None and style.continuous:
+        norm_type = _GateNormalize if style.gate_flags is not None else Normalize
+        norm = norm_type(*style.value_range, clip=True)
+    else:
+        levels = (np.asarray(style.levels, dtype=float) if style.levels is not None
+                  else MaxNLocator(nbins=style.bins).tick_values(*style.value_range))
+        norm_type = _GateBoundaryNorm if style.gate_flags is not None else BoundaryNorm
+        norm = norm_type(levels, ncolors=cmap.N, clip=True)
+        if ticks is None:
+            ticks = levels
+        if labels is None:
+            labels = _format_ticks(ticks)
+    if style.gate_flags is not None:
+        norm.flags = style.gate_flags
+    return cmap, norm, ticks, labels
 
 
 def create_standard_axes(fig=None, orientation="vertical", projection=None):
@@ -324,6 +475,7 @@ def create_standard_axes(fig=None, orientation="vertical", projection=None):
     else:
         ax = fig.add_axes([0.08, 0.10, 0.76, 0.82], projection=projection)
         cax = fig.add_axes([0.86, 0.10, 0.03, 0.82])
+    cax._pycwr_auto_layout = True
     return fig, ax, cax
 
 
@@ -505,19 +657,17 @@ def apply_cartesian_axes(ax, extent_km, title=None, labels=None):
     min_x, max_x, min_y, max_y = extent_km
     if labels is None:
         labels = ("East of radar (km)", "North of radar (km)")
-    max_extent = max(abs(min_x), abs(max_x), abs(min_y), abs(max_y))
-    major_step = nice_step(max_extent, target_steps=4)
-    minor_step = max(major_step / 5.0, 1.0)
     ax.set_aspect("equal")
     ax.set_xlim([min_x, max_x])
     ax.set_ylim([min_y, max_y])
     ax.set_xlabel(labels[0])
     ax.set_ylabel(labels[1])
     ax.set_title(title or "")
-    ax.xaxis.set_major_locator(MultipleLocator(major_step))
-    ax.xaxis.set_minor_locator(MultipleLocator(minor_step))
-    ax.yaxis.set_major_locator(MultipleLocator(major_step))
-    ax.yaxis.set_minor_locator(MultipleLocator(minor_step))
+    # A zoomed view can be a long way from the radar. Use its visible width.
+    for axis, span in ((ax.xaxis, max_x - min_x), (ax.yaxis, max_y - min_y)):
+        step = nice_step(abs(span), target_steps=8)
+        axis.set_major_locator(MultipleLocator(step))
+        axis.set_minor_locator(MultipleLocator(step / 5.0))
     ax.tick_params(axis="both", which="major", direction="in")
     ax.tick_params(axis="both", which="minor", direction="in")
 
@@ -556,12 +706,55 @@ def add_cartesian_reference(ax, extent_km, reference_options=None):
         )
 
 
+def cjk_font_name():
+    """Find a local font without changing Matplotlib's global settings."""
+    from matplotlib import font_manager
+
+    available = {font.name for font in font_manager.fontManager.ttflist}
+    candidates = ("Noto Sans CJK SC", "Noto Sans CJK JP", "Source Han Sans SC",
+                  "SimHei", "Microsoft YaHei", "PingFang SC", "WenQuanYi Zen Hei", "Arial Unicode MS")
+    return next((name for name in candidates if name in available), None)
+
+
+def _category_labels(table, labels, title, horizontal):
+    """Fit the default class names without modifying custom tick labels."""
+    family = cjk_font_name()
+    font = {"fontfamily": family} if family else {}
+    if not family and title == default_colorbar_label("HCL"):
+        title = "Hydrometeor class"
+    if labels is not None and tuple(labels) == table.categories:
+        if not family:
+            if table.levels[0] == 1:
+                names = ("Drizzle", "Rain", "Ice", "Dry snow aggr.", "Wet snow", "Vertical ice",
+                         "Light graupel", "Dense graupel", "Hail", "Big drops")
+                labels = [f"{i} {name}" for i, name in enumerate(names, 1)]
+            else:
+                labels = ("Light rain", "Heavy rain", "Big drops", "Clear air", "Clutter",
+                          "Dry snow", "Wet snow", "Ice", "Graupel", "Unknown")
+        if horizontal:
+            font["fontsize"] = 8
+            labels = [label.replace(" ", "\n").replace("干雪聚合体", "干雪\n聚合体") for label in labels]
+    return labels, title, font
+
+
 def add_colorbar(ax, mappable, style, fig=None):
     if not style.colorbar.visible:
         return None
     fig = fig if fig is not None else ax.figure
-    cmap, _, ticks, ticklabels = build_colormap(style)
-    del cmap
+    _, _, ticks, ticklabels = build_colormap(style)
+    cmap, norm = mappable.cmap, mappable.norm
+    horizontal = style.colorbar.orientation == "horizontal"
+    category = getattr(getattr(norm, "table", None), "number", None) == 15
+    cax = style.colorbar.cax
+    if category and getattr(cax, "_pycwr_auto_layout", False):
+        # The fixed legacy axes leave room only for numeric ticks. Respect
+        # explicit user layouts and Matplotlib's automatic subplot sizing.
+        if horizontal:
+            ax.set_position([0.08, 0.30, 0.84, 0.60])
+            cax.set_position([0.08, 0.18, 0.84, 0.05])
+        else:
+            ax.set_position([0.08, 0.10, 0.61, 0.82])
+            cax.set_position([0.71, 0.10, 0.03, 0.82])
     colorbar = fig.colorbar(
         mappable=mappable,
         ax=ax,
@@ -569,13 +762,29 @@ def add_colorbar(ax, mappable, style, fig=None):
         orientation=style.colorbar.orientation,
         ticks=ticks,
     )
+    label, font = style.colorbar.label, {}
+    if category:
+        ticklabels, label, font = _category_labels(norm.table, ticklabels, label, horizontal)
     if ticklabels is not None and ticks is not None:
         if style.colorbar.orientation == "vertical":
-            colorbar.ax.set_yticklabels(ticklabels)
+            colorbar.ax.set_yticklabels(ticklabels, **font)
         else:
-            colorbar.ax.set_xticklabels(ticklabels)
-    if style.colorbar.label:
-        colorbar.set_label(style.colorbar.label)
+            colorbar.ax.set_xticklabels(ticklabels, **font)
+    if label:
+        colorbar.set_label(label, **font)
+    folded = getattr(norm, "flags", {}).get(1)
+    if folded is not None:
+        folded = _active_gate_mask(np.ma.getdata(mappable.get_array()), folded)
+    if folded is not None and folded.any() and cmap(cmap.N)[3] > 0:
+        # The fold marker is not a measurement or a high-end velocity bin.
+        vertical = style.colorbar.orientation == "vertical"
+        color = cmap(cmap.N)
+        colorbar.ax.text(
+            0.5 if vertical else 1.04, 1.02 if vertical else 0.5, "RF",
+            transform=colorbar.ax.transAxes, ha="center", va="bottom" if vertical else "center",
+            fontsize=8, color="black" if np.mean(color[:3]) > 0.55 else "white",
+            bbox={"facecolor": color, "edgecolor": "none", "pad": 2},
+        )
     mappable.pycwr_colorbar = colorbar
     return colorbar
 
@@ -626,7 +835,7 @@ def _auto_tick_step(extent):
     return max(nice_step(max(lon_span, lat_span), target_steps=5), 0.1)
 
 
-def apply_map_axes(ax, extent, map_options, title=None):
+def apply_map_axes(ax, extent, map_options, title=None, *, cmap=None):
     map_options = _default_map_options(map_options)
     data_crs = map_options.data_crs
     extent = normalize_geographic_extent(extent)
@@ -650,16 +859,24 @@ def apply_map_axes(ax, extent, map_options, title=None):
         ax.add_feature(cfeature.RIVERS.with_scale(map_options.feature_scale), zorder=3)
     if map_options.add_province_outline:
         shp_info = get_cn_shp_info()
+        color = getattr(map_options, "province_color", None)
+        if color is None:
+            # A transparent gate exposes the axes background. Use mid-grey
+            # when the two gate masks have opposing backgrounds.
+            background = ax.get_facecolor()
+            masks = (cmap(np.nan), cmap(-1)) if cmap is not None else (background,)
+            dark = [np.mean(c[:3] if c[3] else background[:3]) < 0.5 for c in masks]
+            color = "#dddddd" if all(dark) else "#777777" if any(dark) else "black"
         ax.add_feature(
             cfeature.ShapelyFeature(
                 shp_info.geometries(),
                 data_crs,
-                edgecolor="k",
+                edgecolor=color,
                 facecolor="none",
             ),
             linewidth=map_options.province_linewidth,
             linestyle="-",
-            zorder=5,
+            zorder=19.5,
             alpha=map_options.province_alpha,
         )
     ax.set_title(title or "", fontsize=14)
@@ -695,8 +912,11 @@ def plot_map(
     map_options = _default_map_options(map_options)
     cmap, norm, _, _ = build_colormap(style, data=data)
     extent = geographic_extent_from_lonlat(lon, lat, extent=extent)
-    apply_map_axes(ax, extent, map_options=map_options)
+    apply_map_axes(ax, extent, map_options=map_options, cmap=cmap)
     mesh_lon, mesh_lat = pcolormesh_coordinates(lon, lat, data)
+    # Province outlines must remain visible above opaque gates and below
+    # the section lines drawn by GraphMap.add_lines_map at zorder 20.
+    kwargs.setdefault("zorder", 19)
     mesh = ax.pcolormesh(
         mesh_lon,
         mesh_lat,
@@ -705,7 +925,6 @@ def plot_map(
         norm=norm,
         transform=map_options.data_crs,
         shading="auto",
-        zorder=20,
         **kwargs
     )
     add_colorbar(ax, mesh, style, fig=fig)
@@ -737,7 +956,8 @@ def _sanitize_section_panel(x_coords, z_coords, section_data):
     """Drop non-finite padded rows/columns before plotting a section panel."""
     x_array = as_numpy(x_coords).astype(float)
     z_array = as_numpy(z_coords).astype(float)
-    section_array = as_numpy(section_data).astype(float)
+    # Keep float32 observations at their original precision for colour breaks.
+    section_array = as_numpy(section_data)
     if x_array.shape != section_array.shape or z_array.shape != section_array.shape:
         return x_array, z_array, section_array
     finite = np.isfinite(x_array) & np.isfinite(z_array)
@@ -759,13 +979,57 @@ def section_dataset_to_arrays(section, field_name=None):
         field_name = section.attrs.get("field_name")
     if not field_name or field_name not in section.data_vars:
         raise KeyError("field_name must reference a data variable in the section dataset")
-    if "distance_ground" in section:
-        mesh_x = as_numpy(section["distance_ground"])
-    elif "distance" in section.coords:
+    # A transect follows its starting point. Using the magnitude of (x, y)
+    # would fold both sides of the radar onto the same axis.
+    along_line = section.attrs.get("section_type") == "section"
+    if "distance" in section.coords and (along_line or "distance_ground" not in section):
         mesh_x = np.broadcast_to(as_numpy(section["distance"]), as_numpy(section[field_name]).shape)
+    elif "distance_ground" in section:
+        mesh_x = as_numpy(section["distance_ground"])
     else:
         raise KeyError("section dataset must provide distance information")
     return mesh_x, as_numpy(section["z"]), as_numpy(section[field_name]), field_name
+
+
+def _rhi_mesh_coordinates(section, distance, height):
+    """Give masked padding finite mesh coordinates without changing the observations."""
+    missing = ~np.isfinite(distance) | ~np.isfinite(height)
+    if "range" in section:
+        missing &= ~np.isfinite(as_numpy(section["range"]))
+    if not missing.any() or missing.all():
+        return distance, height
+
+    # Matplotlib requires a rectangular mesh, including for masked gates.
+    # Continue each shorter beam at its own gate spacing. Copying the longest
+    # row's ranges can make the mesh turn back on itself for mixed resolutions.
+    distance, height = distance.copy(), height.copy()
+    altitude = section.attrs.get("radar_altitude_m")
+    if altitude is not None and "range" in section and "elevation" in section:
+        ranges = as_numpy(section["range"])
+        rows, cols = np.nonzero(missing)
+        last = np.isfinite(ranges).sum(axis=1)[rows] - 1
+        end = ranges[rows, last]
+        step = end - np.where(last > 0, ranges[rows, last - 1], 0.0)
+        extrapolated = end + (cols - last) * step
+        x, y, z = antenna_to_cartesian_cwr(
+            extrapolated, 0.0, as_numpy(section["elevation"])[rows, 0], altitude,
+            effective_earth_radius=section.attrs.get("effective_earth_radius_m"),
+        )
+        distance[missing] = np.hypot(x, y)
+        height[missing] = z
+    else:
+        # Older extracted sections have no projection metadata. Extend the
+        # last segment of the coordinate mesh only, leaving field gaps masked.
+        for row in np.flatnonzero(missing.any(axis=1)):
+            valid = np.flatnonzero(~missing[row])
+            if not valid.size:
+                continue
+            last = valid[-1]
+            cols = np.arange(last + 1, distance.shape[1])
+            for grid in (distance, height):
+                step = grid[row, last] - grid[row, last - 1] if last else 0.0
+                grid[row, cols] = grid[row, last] + (cols - last) * step
+    return distance, height
 
 
 def _section_panels(mesh_xy, mesh_z, field_data):
@@ -789,9 +1053,13 @@ def plot_vertical_section(
     labels=None,
     **kwargs
 ):
+    from .colors import _RadarNorm
+
     require_mpl_axes(ax)
+    section_type = getattr(mesh_xy, "attrs", {}).get("section_type")
     if labels is None:
-        labels = ("Distance from section start (km)", "Height (km)")
+        xlabel = "Ground distance from radar (km)" if section_type == "rhi" else "Distance from section start (km)"
+        labels = (xlabel, "Height (km)")
     last_mesh = None
     height_limit = height_km
     panels = _section_panels(mesh_xy, mesh_z, field_data)
@@ -800,23 +1068,38 @@ def plot_vertical_section(
     if style.value_range is None and style.norm is None and style.levels is None:
         normalize_style(style, data=np.concatenate([as_numpy(panel[2]).ravel() for panel in panels]))
     cmap, norm, _, _ = build_colormap(style)
+    gate_codes = None
+    if hasattr(norm, "flags") and hasattr(mesh_xy, "data_vars"):
+        if isinstance(norm, _RadarNorm) and mesh_xy.attrs.get("original_container") in ("WSR98D", "CINRAD/SAB"):
+            norm.source_float32 = True
+        if "gate_code" in mesh_xy.coords:
+            gate_codes = as_numpy(mesh_xy.coords["gate_code"])
+    flagged = gate_codes is not None or bool(getattr(norm, "flags", {}))
     if height_limit is None:
         max_height = 0.0
         for _, z_coords, section in panels:
             array = as_numpy(section).astype(float)
-            if array.size == 0 or np.isnan(array).all():
+            if array.size == 0 or (not flagged and np.isnan(array).all()):
                 continue
             max_height = max(max_height, float(np.nanmax(as_numpy(z_coords)) / 1000.0))
         headroom = 0.5 if max_height <= 0.0 else max(0.5, max_height * 0.05)
         height_limit = (0.0, max_height + headroom)
     for x_coords, z_coords, section in panels:
         array = as_numpy(section).astype(float)
-        if array.size == 0 or np.isnan(array).all():
+        if array.size == 0 or (not flagged and np.isnan(array).all()):
             continue
+        if section_type == "rhi":
+            x_coords, z_coords = _rhi_mesh_coordinates(mesh_xy, x_coords, z_coords)
         panel_x, panel_z, panel_section = _sanitize_section_panel(x_coords, z_coords, section)
-        if panel_section.size == 0 or np.isnan(panel_section).all():
+        if panel_section.size == 0 or (not flagged and np.isnan(panel_section).all()):
             continue
         trimmed = _trim_section_data(panel_x, panel_z, panel_section)
+        if gate_codes is not None:
+            codes = gate_codes
+            if codes.shape != panel_section.shape:
+                _, _, codes = _sanitize_section_panel(x_coords, z_coords, codes)
+            codes = _trim_section_data(panel_x, panel_z, codes)
+            norm.flags = {code: codes == code for code in (0, 1) if np.any(codes == code)}
         mesh_x, mesh_z_coords = pcolormesh_coordinates(panel_x / 1000.0, panel_z / 1000.0, trimmed)
         last_mesh = ax.pcolormesh(
             mesh_x,
@@ -833,6 +1116,16 @@ def plot_vertical_section(
     ax.set_ylabel(labels[1], fontsize=13)
     ax.set_title(title or "", fontsize=15)
     ax.set_ylim(list(height_limit))
+    if section_type == "rhi" and "distance_ground" in mesh_xy:
+        # The masked continuation must never enlarge the displayed coverage.
+        distances = as_numpy(mesh_xy["distance_ground"])
+        extent = distances[np.isfinite(distances)].max(initial=0.0)
+        if extent > 0.0:
+            ax.set_xlim(0.0, extent / 1000.0)
+    elif section_type == "section" and "distance" in mesh_xy.coords:
+        distance = as_numpy(mesh_xy["distance"])
+        if distance.size > 1 and np.isfinite(distance[[0, -1]]).all() and distance[0] != distance[-1]:
+            ax.set_xlim(distance[0] / 1000.0, distance[-1] / 1000.0)
     ax.tick_params(axis="both", which="major", labelsize=11, direction="in")
     ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.5)
     add_colorbar(ax, last_mesh, style, fig=fig)

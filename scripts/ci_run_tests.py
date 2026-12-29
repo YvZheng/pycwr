@@ -30,7 +30,12 @@ def main():
             "test_public_io_contracts", "test_public_science_contracts", "test_public_interop_contracts",
             "test_regression_grid", "test_regression_geometry", "test_regression_science",
             "test_regression_security.ReaderSecurityTests", "test_reader_alignment", "test_real_volumes",
-            "test_interop_roundtrip",
+            "test_interop_roundtrip", "test_array_reader", "test_volume_io", "test_nexrad_integrity",
+            "test_nadpa_arrays", "test_sc_spec", "test_pa_spec",
+            "test_network_locations", "test_rhi_nodes", "test_qc_native", "test_vvp_sparse", "test_vwp_gaps",
+            "test_sab_standard", "test_sab_export", "test_wsr98d_flags", "test_compressed_streams",
+            "test_wsr98d_compression", "test_wsr98d_grids", "test_wsr98d_metadata",
+            "test_wsr98d_rhi", "test_wsr98d_precision", "test_extended_samples",
         ])
     else:
         suite = unittest.defaultTestLoader.discover(str(tests), pattern="test_*.py")

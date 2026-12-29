@@ -63,6 +63,22 @@ def _deg2rad_sin_cos(values):
     return np.sin(radians), np.cos(radians)
 
 
+def _earth_precision(value):
+    """Use double precision before adding metre offsets to the Earth radius."""
+    if getattr(value, "dtype", None) in (np.float16, np.float32):
+        return value.astype(np.float64)
+    return value
+
+
+def _beam_arc_height(r, sin_e, cos_e, h, radius):
+    dtype = np.result_type(r, sin_e, h, 1.)
+    r = _earth_precision(r)
+    radial = r * cos_e
+    gate_radius = np.sqrt(radial * radial + (radius + _earth_precision(h) + r * sin_e) ** 2)
+    arc = radius * np.arcsin(np.clip(radial / gate_radius, -1., 1.))
+    return arc.astype(dtype, copy=False), (gate_radius - radius).astype(dtype, copy=False)
+
+
 def _antenna_vectors_to_cartesian_impl(
     ranges,
     azimuths,
@@ -84,11 +100,19 @@ def _antenna_vectors_to_cartesian_impl(
     cos_e = cos_e[:, np.newaxis]
 
     R = resolve_effective_earth_radius(effective_earth_radius)
-    radial = r * cos_e
-    gate_radius = np.sqrt(radial * radial + (R + h + r * sin_e) ** 2)
-    z = gate_radius - R
-    arc_arg = np.clip(radial / gate_radius, -1.0, 1.0)
-    s = R * np.arcsin(arc_arg)
+    # A PPI often contains hundreds of rays at just a few encoded elevations.
+    # Compute the range-dependent part once per distinct angle, without binning.
+    inverse = None
+    if (r.size >= 64 and elevations.ndim == 1 and elevations.size >= 64
+            and np.ndim(h) == 0 and np.isfinite(elevations).all()):
+        _, positions, indices = np.unique(elevations, return_index=True, return_inverse=True)
+        if positions.size * 2 < elevations.size:
+            sin_e, cos_e = sin_e[positions], cos_e[positions]
+            inverse = indices.reshape(-1)
+    s, z = _beam_arc_height(r, sin_e, cos_e, h, R)
+    if inverse is not None:
+        z = z[inverse]
+        s = s[inverse]
     x = s * sin_a
     y = s * cos_a
     return x, y, z
@@ -188,10 +212,7 @@ def antenna_to_cartesian_cwr(ranges, azimuths, elevations, h, effective_earth_ra
     R = resolve_effective_earth_radius(effective_earth_radius)
     r = np.asarray(ranges) * 1.0  # distances to gates in meters.
 
-    radial = r * cos_e
-    gate_radius = np.sqrt(radial ** 2 + (R + h + r * sin_e) ** 2)
-    z = gate_radius - R
-    s = R * np.arcsin(np.clip(radial / gate_radius, -1.0, 1.0))  # arc length in m.
+    s, z = _beam_arc_height(r, sin_e, cos_e, h, R)
     x = s * sin_a
     y = s * cos_a
 
@@ -208,17 +229,24 @@ def cartesian_xyz_to_antenna(x, y, z, h, effective_earth_radius=None):
     """
     R = resolve_effective_earth_radius(effective_earth_radius)
     s = np.hypot(x, y)
-    radar_radius = R + h
-    gate_radius = R + z
-    ranges_sq = radar_radius ** 2 + gate_radius ** 2 - 2 * radar_radius * gate_radius * np.cos(s / R)
-    ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
+    dtype = np.result_type(s, z, h, 1.)
+    # Promote before subtracting integer heights. Directly above the radar,
+    # identical input heights should still describe the same point.
+    dz = np.subtract(z, h, dtype=np.result_type(dtype, np.float64))
+    vertical = s == 0
+    if np.any(vertical):
+        dz = np.where(vertical, np.subtract(z, h, dtype=dtype), dz)[()]
+
+    # The half-angle form of 1 - cos(s/R) preserves sub-metre separations.
+    diameter = 2 * (R + _earth_precision(z))
+    drop = diameter * np.sin(_earth_precision(s) / (2 * R)) ** 2
+    ranges = np.sqrt(dz * dz + 2 * (R + _earth_precision(h)) * drop)
+    along = np.sqrt(np.maximum(drop * (diameter - drop), 0.))
     with np.errstate(invalid="ignore", divide="ignore"):
-        cos_arg = (radar_radius ** 2 + ranges ** 2 - gate_radius ** 2) / (2 * radar_radius * ranges)
-    cos_arg = np.clip(cos_arg, -1.0, 1.0)
-    elevation = (np.arccos(cos_arg) - np.pi / 2) * 180. / np.pi
+        elevation = np.rad2deg(np.arctan((dz - drop) / along))
 
     azimuth = _azimuth(x, y)
-    return azimuth, ranges, elevation
+    return azimuth, ranges.astype(dtype, copy=False), elevation.astype(dtype, copy=False)
 
 def cartesian_xy_elevation_to_range_z(x, y, elevation, h, effective_earth_radius=None):
     """Invert planar coordinates and elevation back to slant range and height.
@@ -228,24 +256,31 @@ def cartesian_xy_elevation_to_range_z(x, y, elevation, h, effective_earth_radius
     """
     R = resolve_effective_earth_radius(effective_earth_radius)
     s = np.hypot(x, y)
-    phi = s / R
-    el = np.deg2rad(elevation)
-    denom = np.cos(phi) - np.sin(phi) * np.tan(el)
-    radar_radius = R + h
+    dtype = np.result_type(s, np.asarray(elevation), h, 1.)
+    el = np.deg2rad(_earth_precision(elevation))
+    phi = _earth_precision(s) / R
+    sin_phi = np.sin(phi)
+    rise = sin_phi * np.tan(el)
+    denom = np.cos(phi) - rise
+    radar_radius = R + _earth_precision(h)
     with np.errstate(invalid="ignore", divide="ignore"):
         Rp = np.divide(radar_radius, denom)
     z = Rp - R
-    ranges_sq = radar_radius ** 2 + (R + z) ** 2 - 2 * radar_radius * (R + z) * np.cos(phi)
-    ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
+    ranges = np.abs(Rp) * np.sqrt(sin_phi * sin_phi + rise * rise)
     az = _azimuth(x, y)
-    return az, ranges, z
+    return az, ranges.astype(dtype, copy=False), z.astype(dtype, copy=False)
 
 
 cartesian_to_antenna_cwr = cartesian_xy_elevation_to_range_z
 
 def _azimuth(x, y):
     """Compute azimuth from Cartesian x/y offsets relative to the radar."""
-    az = np.mod(np.pi / 2 - np.arctan2(y, x), 2 * np.pi)
+    az = np.pi / 2 - np.arctan2(y, x)
+    # atan2 limits the interval to [-pi/2, 3*pi/2]. Only one turn is needed.
+    if type(az) is np.ndarray:
+        np.add(az, 2 * np.pi, out=az, where=az < 0)
+    else:
+        az = np.mod(az, 2 * np.pi)
     return np.rad2deg(az)
 
 def antenna_vectors_to_cartesian_cwr(ranges, azimuths, elevations, h=0, edges=False,
@@ -870,20 +905,87 @@ def cartesian_to_geographic_aeqd(x, y, lon_0, lat_0, R=6370997.):
     sin_lat_0 = np.sin(lat_0_rad)
     cos_lat_0 = np.cos(lat_0_rad)
 
-    rho = np.hypot(x, y)
-    c = rho / R
-    sin_c = np.sin(c)
-    cos_c = np.cos(c)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        arcsin_arg = cos_c * sin_lat_0 + np.divide(y * sin_c * cos_lat_0, rho)
-    lat_rad = np.arcsin(np.clip(arcsin_arg, -1.0, 1.0))
-    lat_rad = np.where(rho == 0, lat_0_rad, lat_rad)
-    lat_deg = np.rad2deg(lat_rad)
+    def project(x, y):
+        rho = np.hypot(x, y)
+        c = rho / R
+        sin_c = np.sin(c)
+        cos_c = np.cos(c)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            arcsin_arg = cos_c * sin_lat_0 + np.divide(y * sin_c * cos_lat_0, rho)
+        lat_rad = np.arcsin(np.clip(arcsin_arg, -1.0, 1.0))
+        lat_rad = np.where(rho == 0, lat_0_rad, lat_rad)
+        lat_deg = np.rad2deg(lat_rad)
 
-    x1 = x * sin_c
-    x2 = rho * cos_lat_0 * cos_c - y * sin_lat_0 * sin_c
-    lon_rad = lon_0_rad + np.arctan2(x1, x2)
-    lon_deg = np.rad2deg(lon_rad)
-    lon_deg = ((lon_deg + 180.0) % 360.0) - 180.0
+        x1 = x * sin_c
+        x2 = rho * cos_lat_0 * cos_c - y * sin_lat_0 * sin_c
+        lon_rad = lon_0_rad + np.arctan2(x1, x2)
+        lon_deg = np.rad2deg(lon_rad)
+        shifted = lon_deg + 180.0
+        if np.any(shifted >= 360.0) or np.any(shifted < 0.0):
+            shifted = shifted % 360.0
+        lon_deg = shifted - 180.0
 
-    return lon_deg, lat_deg
+        return lon_deg, lat_deg
+
+    # Bound temporary arrays for full sweeps. Preserve the general broadcasting
+    # path for scalar points, coordinate vectors and variable projection origins.
+    if (x.ndim != 2 or x.shape != y.shape or x.size <= 32768
+            or np.ndim(lon_0) or np.ndim(lat_0) or np.ndim(R)):
+        return project(x, y)
+
+    if (x.dtype == y.dtype == np.float64 and np.asarray(sin_lat_0).dtype == np.float64
+            and np.asarray(lon_0_rad).dtype == np.float64 and np.asarray(R).dtype == np.float64):
+        return _project_gates(x, y, lon_0_rad, lat_0_rad, sin_lat_0, cos_lat_0, R)
+    rows = max(1, 16384 // x.shape[1])
+    for start in range(0, x.shape[0], rows):
+        block = slice(start, start + rows)
+        lon, lat = project(x[block], y[block])
+        if start == 0:
+            longitude = np.empty(x.shape, dtype=lon.dtype)
+            latitude = np.empty(x.shape, dtype=lat.dtype)
+        longitude[block], latitude[block] = lon, lat
+    return longitude, latitude
+
+
+def _project_gates(x, y, lon0, lat0, sin_lat, cos_lat, radius):
+    """Evaluate the same AEQD equations with bounded scratch space per sweep."""
+    longitude = np.empty_like(x)
+    latitude = np.empty_like(y)
+    degrees_per_radian = 180.0 / np.pi
+    rows = max(1, 65536 // x.shape[1])
+    scratch = np.empty((3, min(rows, len(x)), x.shape[1]), dtype=x.dtype)
+    for start in range(0, len(x), rows):
+        part = slice(start, start + rows)
+        xx, yy = x[part], y[part]
+        lon, lat = longitude[part], latitude[part]
+        rho, sin_c, cos_c = scratch[:, :len(xx)]
+        np.hypot(xx, yy, out=rho)
+        np.divide(rho, radius, out=lon)
+        np.cos(lon, out=cos_c)
+        np.sin(lon, out=sin_c)
+
+        np.multiply(yy, sin_c, out=lat)
+        lat *= cos_lat
+        with np.errstate(invalid="ignore", divide="ignore"):
+            lat /= rho
+        np.multiply(cos_c, sin_lat, out=lon)
+        lat += lon
+        np.clip(lat, -1.0, 1.0, out=lat)
+        np.arcsin(lat, out=lat)
+        np.copyto(lat, lat0, where=rho == 0)
+        lat *= degrees_per_radian
+
+        np.multiply(yy, sin_lat, out=lon)
+        lon *= sin_c
+        rho *= cos_lat
+        rho *= cos_c
+        rho -= lon
+        np.multiply(xx, sin_c, out=lon)
+        np.arctan2(lon, rho, out=lon)
+        lon += lon0
+        lon *= degrees_per_radian
+        lon += 180.0
+        if np.any(lon >= 360.0) or np.any(lon < 0):
+            lon %= 360.0
+        lon -= 180.0
+    return longitude, latitude

@@ -10,6 +10,10 @@ on:
         description: "Publish tested artifacts to GitHub Releases and PyPI"
         type: boolean
         default: false
+      defer_macos_arm64:
+        description: "Stage Apple silicon wheels separately for 1.1.0 only"
+        type: boolean
+        default: false
       verify_candidate:
         description: "Recheck the pinned release candidate without rebuilding it"
         type: boolean
@@ -41,6 +45,7 @@ jobs:
       - name: Check release version and trigger
         id: version
         env:
+          DEFER_APPLE: ${{ inputs.defer_macos_arm64 }}
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           PUBLISH_INPUT: ${{ inputs.publish }}
@@ -62,6 +67,9 @@ jobs:
           # Promotion always uses the previously tested bytes when a release has a pin.
           pin = pathlib.Path(f"docs/releases/{version}.candidate.json")
           verify_candidate = os.environ["VERIFY_CANDIDATE"] == "true"
+          if os.environ["DEFER_APPLE"] == "true":
+              assert version == "1.1.0" and os.environ["EVENT_NAME"] == "workflow_dispatch"
+              assert not tagged and not verify_candidate and not pin.exists()
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               if verify_candidate or (publish and pin.exists()):
                   spec = json.loads(pin.read_text())
@@ -97,6 +105,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26, windows-2025, windows-11-arm]
+        exclude: ${{ fromJSON(inputs.defer_macos_arm64 && '[{"os":"macos-26"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -158,7 +167,7 @@ jobs:
       - name: Verify all compiled wheels and produce checksums
         env:
           RELEASE_VERSION: ${{ needs.build-sdist.outputs.version }}
-        run: python scripts/verify_release.py dist "$RELEASE_VERSION"
+        run: python scripts/verify_release.py dist "$RELEASE_VERSION" ${{ inputs.defer_macos_arm64 && '--defer-macos-arm64' || '' }}
       - name: Confirm the regenerated manifest matches the pinned candidate
         if: needs.build-sdist.outputs.candidate != ''
         run: cmp accepted.sha256 dist/SHA256SUMS

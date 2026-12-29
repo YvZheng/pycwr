@@ -71,17 +71,18 @@ class ReaderSecurityTests(unittest.TestCase):
             bogus.write_bytes(bytes(payload))
             self.assertIsNone(radar_format(str(bogus)))
 
-    def test_radar_format_identifies_ar2v_archive_without_station_fallback(self):
+    def test_radar_format_identifies_level2_archive_without_station_fallback(self):
         from pycwr.io import read_auto
         from pycwr.io.util import radar_format
 
         with tempfile.TemporaryDirectory() as tmpdir:
             sample = Path(tmpdir) / "Z_RADR_I_Z9210_20190809065521_O_DOR_SA_CAP.bin.bz2"
-            sample.write_bytes(bz2.compress(b"AR2V0006.589" + b"\x00" * 256))
-
-            self.assertEqual(radar_format(str(sample)), "NEXRAD_LEVEL2")
-            with self.assertRaisesRegex(TypeError, "NEXRAD Level II archive import is not implemented"):
-                read_auto(str(sample))
+            for signature in (b"AR2V0006.589", b"ARCHIVE2    "):
+                with self.subTest(signature=signature):
+                    sample.write_bytes(bz2.compress(signature + b"\x00" * 256))
+                    self.assertEqual(radar_format(str(sample)), "NEXRAD_LEVEL2")
+                    with self.assertRaisesRegex(TypeError, "NEXRAD Level II archive import is not implemented"):
+                        read_auto(str(sample))
 
     def test_prepare_for_read_wraps_single_member_zip_with_seek_support(self):
         from pycwr.io.util import _prepare_for_read
@@ -135,6 +136,24 @@ class WebViewerSecurityTests(unittest.TestCase):
         except ImportError as exc:  # pragma: no cover
             self.skipTest(f"Flask viewer dependencies are unavailable: {exc}")
         return create_app(allowed_roots=[allowed_root], auth_token="test-token")
+
+    def test_unknown_site_is_valid_json(self):
+        import json
+        from test_public_io_contracts import sab_fixture
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "anonymous.bin"
+            path.write_bytes(sab_fixture())
+            client = self._create_app(tmpdir).test_client()
+            headers = {"X-PYCWR-Token": "test-token"}
+            with self.assertWarns(UserWarning):
+                response = client.get("/api/metadata", query_string={"path": str(path)}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            metadata = json.loads(response.data, parse_constant=self.fail)
+            self.assertEqual(metadata["site"], dict(longitude=None, latitude=None, altitude=None))
+            for endpoint in ("/plot/ppi_map.png", "/plot/ppi.png"):
+                image = client.get(endpoint, query_string={"path": str(path)}, headers=headers)
+                self.assertEqual(image.status_code, 400)
 
     def test_api_requires_token(self):
         with tempfile.TemporaryDirectory() as tmpdir:

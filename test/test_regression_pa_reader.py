@@ -1,47 +1,24 @@
 import unittest
-from pathlib import Path
 
 import numpy as np
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import ZA460, require_archive
+else:
+    from _archive_samples import ZA460, require_archive
+
 
 class PAReaderRegressionTests(unittest.TestCase):
-    @staticmethod
-    def _sample_path():
-        return (
-            Path(__file__).resolve().parents[2]
-            / "Z_RADR_I_ZA460_20240808142000_O_DOR-XPD-CAP-FMT.BIN"
-        )
-
-    @staticmethod
-    def _sample_zip_path():
-        return (
-            Path(__file__).resolve().parents[2]
-            / "ZA460"
-            / "Z_RADR_I_ZA460_20240808142000_O_DOR-XPD-CAP-FMT.BIN.zip"
-        )
-
-    def _require_sample(self):
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("PA sample file is not available in this workspace")
-        return sample
-
-    def _require_zip_sample(self):
-        sample = self._sample_zip_path()
-        if not sample.exists():
-            self.skipTest("PA zip sample file is not available in this workspace")
-        return sample
-
     def test_radar_format_identifies_pa_sample(self):
         from pycwr.io.util import radar_format
 
-        sample = self._require_sample()
+        sample = require_archive(ZA460)
         self.assertEqual(radar_format(str(sample)), "PA")
 
     def test_read_auto_and_read_pa_match_on_real_sample(self):
         from pycwr.io import read_PA, read_auto
 
-        sample = self._require_sample()
+        sample = require_archive(ZA460)
         auto = read_auto(str(sample))
         direct = read_PA(str(sample))
 
@@ -68,8 +45,8 @@ class PAReaderRegressionTests(unittest.TestCase):
     def test_read_auto_accepts_single_file_pa_zip_sample(self):
         from pycwr.io import read_PA, read_auto
 
-        sample = self._require_sample()
-        zip_sample = self._require_zip_sample()
+        sample = require_archive(ZA460)
+        zip_sample = require_archive("ZA460", ZA460 + ".zip")
         zipped = read_auto(str(zip_sample))
         direct = read_PA(str(sample))
 
@@ -84,7 +61,7 @@ class PAReaderRegressionTests(unittest.TestCase):
         from pycwr.core.PyartRadar import Radar as InternalRadar
         from pycwr.io import read_PA
 
-        sample = self._require_sample()
+        sample = require_archive(ZA460)
         prd = read_PA(str(sample))
         radar = prd.to_pyart_radar(use_external=False, force_rebuild=True)
 
@@ -98,7 +75,7 @@ class PAReaderRegressionTests(unittest.TestCase):
         from pycwr.io import read_PA
         from pycwr.io.PAFile import PABaseData
 
-        sample = self._require_sample()
+        sample = require_archive(ZA460)
         base = PABaseData(str(sample))
         prd = read_PA(str(sample))
 

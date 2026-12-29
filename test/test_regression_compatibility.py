@@ -1,6 +1,5 @@
 import unittest
 import importlib
-from pathlib import Path
 
 import matplotlib
 
@@ -9,16 +8,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import Z9046, require_archive
+else:
+    from _archive_samples import Z9046, require_archive
+
 
 class CompatibilitySmokeTests(unittest.TestCase):
-    @staticmethod
-    def _sample_path():
-        return (
-            Path(__file__).resolve().parents[2]
-            / "Z9046"
-            / "Z_RADR_I_Z9046_20260317065928_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
     def _require_pyart(self):
         try:
             return importlib.import_module("pyart")
@@ -75,9 +71,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
     def test_sample_read_regression(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         self.assertEqual(str(prd.scan_info.scan_type.values), "ppi")
@@ -90,9 +84,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
     def test_extended_reflectivity_sidecar(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         self.assertIn("dBZ", prd.extended_fields)
@@ -126,9 +118,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         from pycwr.draw.RadarPlot import Graph
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         x = np.arange(-50_000.0, 50_001.0, 5_000.0)
@@ -156,9 +146,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         from pycwr.core.NRadar import grid_3d_network_xy
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         native = prd.get_native_sweep_field(0, "dBZ")
@@ -199,9 +187,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         from pycwr.io import read_auto
         pyart = self._require_pyart()
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         self.assertIsNone(prd.PyartRadar)
@@ -224,9 +210,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         from pycwr.io import read_auto
         self._require_xradar()
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         sweeps = prd.to_xradar_sweeps(field_names=["dBZ"])
@@ -251,9 +235,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         radar = prd.to_pyart_radar(strict=True, force_rebuild=True)
@@ -284,9 +266,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import WSR98DFile
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         reader = WSR98DFile.WSR98D2NRadar(WSR98DFile.WSR98DBaseData(str(sample)))
         radar = reader.to_pyart_radar(strict=True)
@@ -298,9 +278,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
     def test_ordered_az_cache_and_sorting(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         ordered = prd.ordered_az()

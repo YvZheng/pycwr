@@ -4,6 +4,28 @@ UINT8 = "B"
 UINT16 = "H"
 UINT32 = "I"
 
+
+_LAYOUTS = ((2432, "SAB"), (4132, "CB"), (3132, "SC"))
+GATE_LIMITS = {2432: (460, 920), 4132: (800, 1600)}
+
+
+def record_layout(size, data=None):
+    """Use per-ray flags to disambiguate common multiples of record sizes."""
+    matches = [(width, family) for width, family in _LAYOUTS if size and size % width == 0]
+    if not matches:
+        raise ValueError("SAB file size is inconsistent with the supported radial layouts.")
+    if len(matches) == 1 or data is None:
+        return matches[0]
+    valid = []
+    for width, family in matches:
+        flags = np.ndarray((size // width,), "<u2", data, offset=14, strides=(width,))
+        if np.all(flags == 1):
+            valid.append((width, family))
+    if len(valid) != 1:
+        raise ValueError("Cannot identify a unique SAB record size from the radial headers.")
+    return valid[0]
+
+
 class SABFormat(object):
 
     def __init__(self):
@@ -36,9 +58,9 @@ class SABFormat(object):
             ('PtrOfReflectivity', UINT16),  # 反射率数据指针(偏离雷达数据信息头的字节数) 表示第一个反射率数据的位置
             ('PtrOfVelocity', UINT16),  # 速度数据指针(偏离雷达数据信息头的字节数),表示第一个速度数据的位置
             ('PtrOfSpectrumWidth', UINT16),  # 谱宽数据指针(偏离雷达数据信息头的字节数),表示第一个谱宽数据的位置
-            ('ResolutionOfVelocity', UINT16),  # 多普勒速度分辨率。 2:表示 0.5 米/秒
+            ('ResolutionOfVelocity', UINT16),  # 速度分辨率 2=0.5、4=1 米/秒，谱宽固定 0.5 米/秒
             ('VcpNumber', UINT16),  # 体扫(VCP)模式
-            ('reserve2', '14s'),  # 保留
+            ('reserve2', '14s'),  # 保留 8 字节及 3 个回放指针，保持原始字段兼容
             ('Nyquist', UINT16),  # Nyquist 速度(表示:数值/100. = 米/秒)
             ('reserve3', '38s'))
 

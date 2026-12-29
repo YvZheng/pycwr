@@ -5,11 +5,14 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
 
 from ._plot_core import (
-    ColorbarOptions,
-    PlotStyle,
+    ColorbarOptions as ColorbarOptions,
+    PlotStyle as PlotStyle,
+    _rhi_plot_data, color_options,
+    array_style,
     as_numpy,
     create_standard_axes,
-    default_sweep_title,
+    default_section_title,
+    default_sweep_title as default_sweep_title,
     ensure_ppi_scan,
     geographic_line_to_cartesian,
     interpolate_points_along_line,
@@ -47,11 +50,10 @@ class VerticalSection(object):
         axis_labels=None,
         **kwargs
     ):
-        field, field_key = resolve_field_data(self.NRadar, 0, field_name, range_mode=range_mode)
-        section = self.NRadar.extract_rhi(azimuth=azimuth, field_name=field_key, range_mode=range_mode)
+        section, sweep, field, field_key = _rhi_plot_data(self.NRadar, azimuth, field_name, range_mode)
         style = resolve_field_style(
             self.NRadar,
-            0,
+            sweep,
             field_key,
             field,
             value_range=normvar,
@@ -62,11 +64,12 @@ class VerticalSection(object):
             colorbar_ticks=colorbar_ticks,
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
+            **color_options(kwargs),
         )
         fig, ax, cax = create_standard_axes(orientation=colorbar_orientation)
         style.colorbar.cax = cax
         if title is None:
-            title = default_sweep_title(self.NRadar, 0)
+            title = default_section_title(self.NRadar, section)
         return plot_vertical_section(
             ax,
             section,
@@ -122,11 +125,12 @@ class VerticalSection(object):
             colorbar_ticks=colorbar_ticks,
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
+            **color_options(kwargs),
         )
         fig, ax, cax = create_standard_axes(orientation=colorbar_orientation)
         style.colorbar.cax = cax
         if title is None:
-            title = default_sweep_title(self.NRadar, 0)
+            title = default_section_title(self.NRadar, section)
         return plot_vertical_section(
             ax,
             section,
@@ -230,9 +234,10 @@ class VerticalSection(object):
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
             colorbar_cax=cax,
+            **color_options(kwargs),
         )
         if title is None:
-            title = default_sweep_title(NRadar, 0)
+            title = default_section_title(NRadar, section)
         return plot_vertical_section(
             ax,
             section,
@@ -285,9 +290,8 @@ class VerticalSection(object):
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
             colorbar_cax=cax,
+            **color_options(kwargs),
         )
-        if title is None:
-            title = default_sweep_title(NRadar, 0)
         radar_lon = float(as_numpy(NRadar.scan_info.longitude))
         radar_lat = float(as_numpy(NRadar.scan_info.latitude))
         start_xy, end_xy = geographic_line_to_cartesian(start_lonlat, end_lonlat, radar_lon, radar_lat)
@@ -297,6 +301,8 @@ class VerticalSection(object):
             field_name=field_key,
             range_mode=range_mode,
         )
+        if title is None:
+            title = default_section_title(NRadar, section)
         if label is None:
             label = ("(Longitude, Latitude) (degrees)", "Height (km)")
         mesh = plot_vertical_section(
@@ -343,18 +349,10 @@ class VerticalSection(object):
         continuously=False,
         **kwargs
     ):
-        style = PlotStyle(
-            cmap=cmap or "viridis",
-            value_range=normvar,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=True,
-                orientation=orient,
-                label=clabel,
-                cax=cx,
-            ),
-        )
+        if hasattr(mesh_xy, "data_vars"):
+            # The dataset form uses mesh_z as the optional variable name.
+            field_data = mesh_xy.get(mesh_z if mesh_z is not None else mesh_xy.attrs.get("field_name"))
+        style = array_style(field_data, cmap, normvar, cmap_bins, continuously, orient, clabel, cx, kwargs)
         return plot_vertical_section(
             ax,
             mesh_xy,
@@ -382,7 +380,7 @@ class VerticalSection(object):
         title=None,
         normvar=None,
         cmap=None,
-        cmap_bins=16,
+        cmap_bins=None,
         orient="horizontal",
         label=None,
         clabel=None,

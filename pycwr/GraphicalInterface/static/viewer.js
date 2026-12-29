@@ -10,9 +10,10 @@ const state = {
   stationFilter: "",
   stationId: "",
   metadata: null,
+  metadataRequest: null,
+  catalogRequest: null,
   playing: false,
   timer: null,
-  renderToken: 0,
   ui: {
     controlsOpen: false,
     sectionOpen: false,
@@ -26,12 +27,15 @@ const state = {
   },
   canvas: {
     image: null,
+    bounds: null,
+    request: null,
     fitScale: 1,
     zoom: 1,
     offsetX: 0,
     offsetY: 0,
     dragging: false,
     dragMoved: false,
+    pendingPick: null,
     dragStartX: 0,
     dragStartY: 0,
     dragOffsetX: 0,
@@ -55,6 +59,11 @@ const els = {
   fieldChipStrip: document.getElementById("field-chip-strip"),
   sweepSelect: document.getElementById("sweep-select"),
   mapToggle: document.getElementById("map-toggle"),
+  reflectivityMode: document.getElementById("reflectivity-mode"),
+  missingColor: document.getElementById("missing-color"),
+  underColor: document.getElementById("under-color"),
+  hideFolded: document.getElementById("hide-folded"),
+  foldedLegend: document.getElementById("folded-legend"),
   metadata: document.getElementById("metadata-list"),
   currentStation: document.getElementById("current-station"),
   currentTime: document.getElementById("current-time"),
@@ -172,8 +181,8 @@ function formatDisplayTime(isoString) {
 }
 
 function formatSite(site) {
-  if (!site) {
-    return "-";
+  if (!site || !Number.isFinite(site.latitude) || !Number.isFinite(site.longitude)) {
+    return "Unknown site";
   }
   return `${site.longitude.toFixed(3)}°, ${site.latitude.toFixed(3)}°`;
 }
@@ -206,8 +215,9 @@ function shouldRefreshSection() {
   return state.ui.sectionOpen && sectionReady() && !state.playing;
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, signal) {
   const response = await fetch(url, {
+    signal,
     headers: {
       "X-Pycwr-Token": state.token,
     },
@@ -234,13 +244,15 @@ function renderRows(container, rows) {
 function syncDrawerState() {
   const anyOpen = state.ui.controlsOpen || state.ui.sectionOpen;
   els.controlDrawer.classList.toggle("is-open", state.ui.controlsOpen);
+  els.controlDrawer.inert = !state.ui.controlsOpen;
   els.controlDrawer.setAttribute("aria-hidden", String(!state.ui.controlsOpen));
   els.sectionPanel.classList.toggle("is-open", state.ui.sectionOpen);
+  els.sectionPanel.inert = !state.ui.sectionOpen;
   els.sectionPanel.setAttribute("aria-hidden", String(!state.ui.sectionOpen));
   els.drawerScrim.hidden = !anyOpen;
   els.controlsToggleButton.classList.toggle("is-active", state.ui.controlsOpen);
   els.sectionToggleButton.classList.toggle("is-active", state.ui.sectionOpen || state.section.mode || Boolean(state.section.objectUrl));
-  els.sectionOpenButton.disabled = !Boolean(state.section.objectUrl);
+  els.sectionOpenButton.disabled = !sectionReady();
 }
 
 function openControls(open) {
@@ -316,10 +328,12 @@ function syncSectionPreview() {
 }
 
 function clearSectionImage() {
+  ++state.section.renderToken;
   revokeSectionObjectUrl();
   els.sectionImage.removeAttribute("src");
-  els.sectionSaveLink.href = "#";
+  els.sectionSaveLink.removeAttribute?.("href");
   els.sectionSaveLink.download = "pycwr-section.png";
+  els.sectionPlaceholder.textContent = "No section rendered yet.";
   syncSectionPreview();
   syncDrawerState();
 }
@@ -377,7 +391,7 @@ function renderStationList() {
   els.stationList.disabled = false;
   const nextStationId = filtered.some((item) => item.station_id === previous) ? previous : filtered[0].station_id;
   els.stationList.value = nextStationId;
-  state.stationId = nextStationId;
+  return nextStationId;
 }
 
 function updateCurrentStrip() {
@@ -386,7 +400,11 @@ function updateCurrentStrip() {
   const profile = currentSweepProfile();
   els.currentStation.textContent = station ? station.station_id : "-";
   els.currentTime.textContent = file ? formatDisplayTime(file.scan_time) : "-";
-  els.currentField.textContent = displayFieldName(activeField());
+  els.currentField.textContent = state.metadata ? displayFieldName(activeField()) : "-";
+  const mode = state.metadata?.reflectivity_mode;
+  els.reflectivityMode.options[0].textContent = mode ? `Auto (${mode.replace("_", " ")})` : "Auto";
+  const folded = state.metadata?.folded_sweeps?.[activeField()] || [];
+  els.foldedLegend.hidden = els.hideFolded.checked || !folded.includes(currentSweep());
   els.currentSweep.textContent = profile ? `${profile.fixed_angle.toFixed(1)} deg` : "-";
 }
 
@@ -405,15 +423,11 @@ function renderFieldChips() {
       button.classList.add("is-active");
     }
     button.textContent = displayFieldName(field);
-    button.addEventListener("click", async () => {
+    button.addEventListener("click", () => {
       els.fieldChipStrip.dataset.currentField = field;
       renderFieldChips();
-      updateCurrentStrip();
-      updateTitle();
-      refreshPlot();
-      if (shouldRefreshSection()) {
-        await refreshSection();
-      }
+      renderMetadata();
+      refreshProducts();
     });
     els.fieldChipStrip.appendChild(button);
   });
@@ -442,6 +456,13 @@ function renderMetadata() {
 function renderTimeline() {
   els.timelineList.innerHTML = "";
   const station = currentStation();
+  const single = !station || station.files.length < 2;
+  if (single && state.playing) {
+    togglePlayback();
+  }
+  els.prevButton.disabled = single;
+  els.playButton.disabled = single;
+  els.nextButton.disabled = single;
   if (!station || !station.files.length) {
     return;
   }
@@ -473,9 +494,18 @@ function updateTitle() {
   els.subtitle.textContent = `${formatDisplayTime(file.scan_time)} | ${state.metadata.scan_type.toUpperCase()} | ${formatSite(state.metadata.site)}`;
 }
 
+function colorOptions() {
+  return {
+    missing_color: els.missingColor.value,
+    under_color: els.underColor.value,
+    folded_color: els.hideFolded.checked ? "transparent" : "purple",
+    reflectivity_mode: els.reflectivityMode.value,
+  };
+}
+
 function plotUrl() {
   const file = currentFile();
-  if (!file) {
+  if (!file || !state.metadata) {
     return "";
   }
   const stageRect = els.imageStage.getBoundingClientRect();
@@ -488,6 +518,7 @@ function plotUrl() {
     field: activeField(),
     sweep: els.sweepSelect.value || "0",
     preset: "standard",
+    ...colorOptions(),
     continuous: "0",
     range_mode: "native",
     width: String(Math.min(width, 2200)),
@@ -497,43 +528,13 @@ function plotUrl() {
   return `${endpoint}?${params.toString()}`;
 }
 
-function currentRangeKm() {
-  const profile = currentSweepProfile();
-  if (!profile) {
-    return 150.0;
-  }
-  const fieldRanges = profile.field_ranges_km || {};
-  const fieldRange = fieldRanges[activeField()];
-  if (fieldRange && Number.isFinite(fieldRange.native) && fieldRange.native > 0) {
-    return fieldRange.native;
-  }
-  if (Number.isFinite(profile.native_max_range_km) && profile.native_max_range_km > 0) {
-    return profile.native_max_range_km;
-  }
-  if (Number.isFinite(profile.aligned_max_range_km) && profile.aligned_max_range_km > 0) {
-    return profile.aligned_max_range_km;
-  }
-  return 150.0;
-}
-
 function currentPlotBounds() {
-  const image = state.canvas.image;
+  const { image, bounds } = state.canvas;
   if (!image) {
     return null;
   }
-  const leftPad = image.width * 0.07;
-  const topPad = image.height * 0.065;
-  const rightPad = image.width * 0.16;
-  const bottomPad = image.height * 0.12;
-  const usableWidth = Math.max(180, image.width - leftPad - rightPad);
-  const usableHeight = Math.max(180, image.height - topPad - bottomPad);
-  const side = Math.min(usableWidth, usableHeight);
-  return {
-    left: leftPad + Math.max(0, (usableWidth - side) / 2),
-    top: topPad + Math.max(0, (usableHeight - side) / 2),
-    width: side,
-    height: side,
-  };
+  // Only a rendered Cartesian PPI provides a scale for picking endpoints.
+  return bounds || { left: 0, top: 0, width: image.width, height: image.height };
 }
 
 function clamp(value, lower, upper) {
@@ -541,18 +542,20 @@ function clamp(value, lower, upper) {
 }
 
 function canvasMetrics() {
+  // The unbordered canvas exactly fills its stage. Keep layout and mouse
+  // coordinates in CSS pixels even on displays with a fractional DPR.
+  const rect = els.canvas.getBoundingClientRect();
+  const width = Math.max(1, rect.width);
+  const height = Math.max(1, rect.height);
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.floor(els.imageStage.clientWidth - 6));
-  const height = Math.max(1, Math.floor(els.imageStage.clientHeight - 6));
-  if (els.canvas.width !== Math.floor(width * dpr) || els.canvas.height !== Math.floor(height * dpr)) {
-    els.canvas.width = Math.floor(width * dpr);
-    els.canvas.height = Math.floor(height * dpr);
-    els.canvas.style.width = `${width}px`;
-    els.canvas.style.height = `${height}px`;
+  const pixelsX = Math.round(width * dpr);
+  const pixelsY = Math.round(height * dpr);
+  if (els.canvas.width !== pixelsX || els.canvas.height !== pixelsY) {
+    els.canvas.width = pixelsX;
+    els.canvas.height = pixelsY;
   }
   const ctx = els.canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
+  ctx.setTransform(pixelsX / width, 0, 0, pixelsY / height, 0, 0);
   return { ctx, width, height };
 }
 
@@ -563,45 +566,35 @@ function resetCanvasView() {
     return;
   }
   const { width, height } = canvasMetrics();
-  const fitScale = 0.97 * Math.min(width / bounds.width, height / bounds.height);
-  state.canvas.fitScale = fitScale;
-  state.canvas.zoom = 1;
-  state.canvas.offsetX = (width - bounds.width * fitScale) / 2 - bounds.left * fitScale;
-  state.canvas.offsetY = (height - bounds.height * fitScale) / 2 - bounds.top * fitScale;
+  // Center the radar, leaving enough space on each side for the full
+  // image, including the title, labels and colour bar outside the axes.
+  const cx = bounds.left + bounds.width / 2;
+  const cy = bounds.top + bounds.height / 2;
+  const fit = Math.min(width / Math.max(cx, image.width - cx), height / Math.max(cy, image.height - cy)) / 2;
+  state.canvas.fitScale = fit;
+  state.canvas.zoom = MIN_CANVAS_ZOOM;
+  state.canvas.offsetX = width / 2 - cx * fit;
+  state.canvas.offsetY = height / 2 - cy * fit;
 }
 
 function constrainCanvasView() {
   const image = state.canvas.image;
-  const bounds = currentPlotBounds();
-  if (!image || !bounds) {
+  if (!image) {
     return;
   }
-  const width = Math.max(1, Math.floor(els.imageStage.clientWidth - 6));
-  const height = Math.max(1, Math.floor(els.imageStage.clientHeight - 6));
-  state.canvas.zoom = clamp(state.canvas.zoom, MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
+  if (state.canvas.zoom === MIN_CANVAS_ZOOM) {
+    resetCanvasView();
+    return;
+  }
+  const { width, height } = els.canvas.getBoundingClientRect();
   const scale = state.canvas.fitScale * state.canvas.zoom;
-  const left = state.canvas.offsetX + bounds.left * scale;
-  const right = state.canvas.offsetX + (bounds.left + bounds.width) * scale;
-  const top = state.canvas.offsetY + bounds.top * scale;
-  const bottom = state.canvas.offsetY + (bounds.top + bounds.height) * scale;
-  const plotWidth = right - left;
-  const plotHeight = bottom - top;
-
-  if (plotWidth <= width - PAN_EDGE_PADDING * 2) {
-    state.canvas.offsetX = (width - plotWidth) / 2 - bounds.left * scale;
-  } else {
-    const minOffsetX = width - PAN_EDGE_PADDING - (bounds.left + bounds.width) * scale;
-    const maxOffsetX = PAN_EDGE_PADDING - bounds.left * scale;
-    state.canvas.offsetX = clamp(state.canvas.offsetX, minOffsetX, maxOffsetX);
+  // Permit panning to the labels as well as to the measured gates.
+  function limit(offset, size, extent) {
+    return clamp(offset, Math.min(0, size - extent - PAN_EDGE_PADDING),
+      Math.max(size - extent, PAN_EDGE_PADDING));
   }
-
-  if (plotHeight <= height - PAN_EDGE_PADDING * 2) {
-    state.canvas.offsetY = (height - plotHeight) / 2 - bounds.top * scale;
-  } else {
-    const minOffsetY = height - PAN_EDGE_PADDING - (bounds.top + bounds.height) * scale;
-    const maxOffsetY = PAN_EDGE_PADDING - bounds.top * scale;
-    state.canvas.offsetY = clamp(state.canvas.offsetY, minOffsetY, maxOffsetY);
-  }
+  state.canvas.offsetX = limit(state.canvas.offsetX, width, image.width * scale);
+  state.canvas.offsetY = limit(state.canvas.offsetY, height, image.height * scale);
 }
 
 function radarKmToImage(point) {
@@ -609,7 +602,7 @@ function radarKmToImage(point) {
   if (!bounds) {
     return null;
   }
-  const rangeKm = currentRangeKm();
+  const rangeKm = bounds.rangeKm;
   if (!rangeKm || rangeKm <= 0) {
     return null;
   }
@@ -632,7 +625,7 @@ function imageToRadarKm(point) {
   ) {
     return null;
   }
-  const rangeKm = currentRangeKm();
+  const rangeKm = bounds.rangeKm;
   if (!rangeKm || rangeKm <= 0) {
     return null;
   }
@@ -665,7 +658,7 @@ function clientToRadarKm(clientX, clientY) {
 }
 
 function drawSectionOverlay(ctx) {
-  if (!state.canvas.image || (!state.section.mode && !state.section.start && !state.section.end)) {
+  if (!state.canvas.bounds || (!state.section.mode && !state.section.start && !state.section.end)) {
     return;
   }
   const bounds = currentPlotBounds();
@@ -710,19 +703,21 @@ function drawSectionOverlay(ctx) {
 
 function drawCanvas() {
   const { ctx, width, height } = canvasMetrics();
-  ctx.fillStyle = "#f4f7fb";
+  ctx.fillStyle = "#f8fafc";
   ctx.fillRect(0, 0, width, height);
   const image = state.canvas.image;
   if (!image) {
     ctx.fillStyle = "#6b7785";
     ctx.font = "16px Times New Roman";
-    ctx.fillText("Select station and timeline frame", 24, 32);
+    ctx.fillText(state.canvas.request ? "Loading radar image…" : "Select station and timeline frame", 24, 32);
     return;
   }
   const scale = state.canvas.fitScale * state.canvas.zoom;
   ctx.save();
   ctx.translate(state.canvas.offsetX, state.canvas.offsetY);
   ctx.scale(scale, scale);
+  // Magnify discrete gates without inventing intermediate colours.
+  ctx.imageSmoothingEnabled = scale * (window.devicePixelRatio || 1) < 1;
   ctx.drawImage(image, 0, 0);
   ctx.restore();
   drawSectionOverlay(ctx);
@@ -732,15 +727,9 @@ function applyZoom(clientX, clientY, factor) {
   if (!state.canvas.image) {
     return;
   }
-  const bounds = currentPlotBounds();
-  if (!bounds) {
-    return;
-  }
-  const anchorImage = {
-    x: bounds.left + bounds.width / 2,
-    y: bounds.top + bounds.height / 2,
-  };
-  const anchorScreen = imageToScreen(anchorImage);
+  const rect = els.canvas.getBoundingClientRect();
+  const anchorScreen = { x: clientX - rect.left, y: clientY - rect.top };
+  const anchorImage = screenToImage(anchorScreen.x, anchorScreen.y);
   state.canvas.zoom = clamp(state.canvas.zoom * factor, MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
   const scale = state.canvas.fitScale * state.canvas.zoom;
   state.canvas.offsetX = anchorScreen.x - anchorImage.x * scale;
@@ -749,40 +738,78 @@ function applyZoom(clientX, clientY, factor) {
   drawCanvas();
 }
 
-function setCanvasImage(url) {
-  const token = ++state.renderToken;
-  const image = new Image();
-  image.onload = () => {
-    if (token !== state.renderToken) {
+function cancelCanvasImage() {
+  if (state.canvas.request) {
+    state.canvas.request.abort();
+    state.canvas.request = null;
+  }
+  state.canvas.bounds = null;
+  state.canvas.image = null;
+  state.canvas.dragging = false;
+  state.canvas.pendingPick = null;
+}
+
+async function setCanvasImage(url) {
+  cancelCanvasImage();
+  const request = new AbortController();
+  state.canvas.request = request;
+  drawCanvas();
+  let objectUrl;
+  try {
+    const response = await fetch(url, { cache: "no-store", signal: request.signal });
+    const bounds = response.ok ? response.headers.get("X-Pycwr-Plot-Bounds") : null;
+    objectUrl = URL.createObjectURL(await response.blob());
+    const image = new Image();
+    image.src = objectUrl;
+    await image.decode();
+    if (request.signal.aborted) {
       return;
+    }
+    state.canvas.bounds = bounds ? JSON.parse(bounds) : null;
+    if (!response.ok) {
+      setStatus("Unable to render radar image.", true);
+    } else if (els.saveLink) {
+      els.saveLink.href = url;
     }
     state.canvas.image = image;
     resetCanvasView();
     drawCanvas();
-  };
-  image.onerror = () => {
-    if (token !== state.renderToken) {
-      return;
+  } catch (error) {
+    if (!request.signal.aborted) {
+      cancelCanvasImage();
+      drawCanvas();
+      setStatus("Unable to render radar image.", true);
     }
-    state.canvas.image = null;
-    drawCanvas();
-    setStatus("Unable to render radar image.", true);
-  };
-  image.src = `${url}&t=${Date.now()}`;
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    if (state.canvas.request === request) {
+      state.canvas.request = null;
+    }
+  }
 }
 
 function refreshPlot() {
   const url = plotUrl();
+  els.saveLink.removeAttribute("href");
   if (!url) {
-    state.canvas.image = null;
+    cancelCanvasImage();
     drawCanvas();
     return;
   }
-  els.saveLink.href = url;
   els.saveLink.download = `${activeField()}_sweep${els.sweepSelect.value || 0}${els.mapToggle.checked ? "_map" : ""}.png`;
   updateCurrentStrip();
   updateTitle();
   setCanvasImage(url);
+}
+
+function refreshProducts() {
+  clearSectionImage();
+  refreshPlot();
+  if (shouldRefreshSection()) {
+    refreshSection();
+  }
 }
 
 function sectionUrl() {
@@ -800,6 +827,7 @@ function sectionUrl() {
     field: activeField(),
     range_mode: "native",
     preset: "standard",
+    ...colorOptions(),
     width: String(Math.min(width, 2200)),
     height: String(Math.min(height, 1400)),
     start_x_km: state.section.start.x.toFixed(1),
@@ -825,7 +853,7 @@ async function refreshSection() {
   els.sectionPlaceholder.hidden = false;
   els.sectionPlaceholder.textContent = "Rendering vertical section...";
   els.sectionImage.hidden = true;
-  els.sectionSaveLink.href = url;
+  els.sectionSaveLink.removeAttribute?.("href");
   els.sectionSaveLink.download = `${activeField()}_section.png`;
   try {
     const response = await fetch(url);
@@ -836,12 +864,15 @@ async function refreshSection() {
     revokeSectionObjectUrl();
     state.section.objectUrl = URL.createObjectURL(blob);
     els.sectionImage.src = state.section.objectUrl;
+    await els.sectionImage.decode();
+    if (token !== state.section.renderToken) {
+      return;
+    }
     syncSectionPreview();
     if (response.ok) {
-      openSectionPanel(true);
+      els.sectionSaveLink.href = url;
       setStatus("Vertical section updated.");
     } else {
-      openSectionPanel(true);
       setStatus("Section request returned an error preview.", true);
     }
   } catch (error) {
@@ -866,9 +897,7 @@ function readSectionInputs() {
   syncSectionInputs();
   syncSectionSummary();
   drawCanvas();
-  if (!sectionReady()) {
-    clearSectionImage();
-  }
+  clearSectionImage();
 }
 
 function resetSectionSelection() {
@@ -898,12 +927,24 @@ function pickSectionPoint(point) {
   drawCanvas();
 }
 
-async function loadMetadata(file) {
+async function loadMetadata(file, signal) {
   if (!file) {
     return;
   }
-  const payload = await fetchJson(`/api/metadata?path=${encodeURIComponent(file.path)}`);
+  cancelCanvasImage();
+  clearSectionImage();
+  const payload = await fetchJson(`/api/metadata?path=${encodeURIComponent(file.path)}`, signal);
+  if (signal?.aborted || file !== currentFile()) {
+    return;
+  }
   state.metadata = payload;
+  const site = payload.site || {};
+  els.mapToggle.disabled = ![site.longitude, site.latitude, site.altitude].every(Number.isFinite);
+  if (els.mapToggle.disabled) {
+    els.mapToggle.checked = false;
+  }
+  els.mapToggle.title = els.mapToggle.disabled ? "Map requires station longitude, latitude and altitude." : "";
+  els.sweepSelect.disabled = false;
   const previousSweep = els.sweepSelect.value;
   clearOptions(els.sweepSelect);
   payload.sweeps.forEach((sweep) => appendOption(els.sweepSelect, String(sweep), String(sweep)));
@@ -915,10 +956,9 @@ async function loadMetadata(file) {
   }
   renderFieldChips();
   renderMetadata();
-  updateCurrentStrip();
-  updateTitle();
   refreshPlot();
   syncSectionSummary();
+  syncDrawerState();
   if (shouldRefreshSection()) {
     await refreshSection();
   }
@@ -931,12 +971,34 @@ async function selectTimelineIndex(index) {
   }
   els.timelineList.dataset.activeIndex = String(index);
   renderTimeline();
+  // Drop the previous frame before changing any of its labels. A delayed
+  // response must not restore an obsolete file, even on an A → B → A switch.
+  state.metadataRequest?.abort();
+  const request = new AbortController();
+  state.metadataRequest = request;
+  state.metadata = null;
+  els.mapToggle.disabled = true;
+  els.sweepSelect.disabled = true;
+  renderFieldChips();
+  renderMetadata();
+  updateCurrentStrip();
+  updateTitle();
+  refreshPlot();
   try {
     setStatus("Loading radar metadata...");
-    await loadMetadata(station.files[index]);
-    setStatus(`Loaded ${station.files[index].name}`);
+    await loadMetadata(station.files[index], request.signal);
+    if (!request.signal.aborted && currentFile() === station.files[index]) {
+      setStatus(`Loaded ${station.files[index].name}`);
+    }
   } catch (error) {
-    setStatus(error.message, true);
+    if (!request.signal.aborted && currentFile() === station.files[index]) {
+      clearOptions(els.sweepSelect);
+      setStatus(error.message, true);
+    }
+  } finally {
+    if (state.metadataRequest === request) {
+      state.metadataRequest = null;
+    }
   }
 }
 
@@ -971,61 +1033,84 @@ function togglePlayback() {
   state.playing = true;
   els.playButton.textContent = "Pause";
   setStatus("Playback started.");
-  state.timer = window.setInterval(() => stepTimeline(1), intervalMs);
+  // A large volume can take longer to render than the playback interval.
+  // Let the pending frame finish before requesting another one.
+  state.timer = window.setInterval(() => {
+    if (!state.metadataRequest && !state.canvas.request) {
+      stepTimeline(1);
+    }
+  }, intervalMs);
 }
 
 async function selectStation(stationId) {
+  if (stationId !== state.stationId) {
+    resetSectionSelection();
+    openSectionPanel(false);
+  }
   state.stationId = stationId;
   const station = currentStation();
   if (!station || !station.files.length) {
     renderTimeline();
     return;
   }
-  els.timelineList.dataset.activeIndex = String(station.files.length - 1);
-  renderTimeline();
   await selectTimelineIndex(station.files.length - 1);
 }
 
 function clearWorkspace() {
+  state.metadataRequest?.abort();
   state.catalog = { stations: [] };
   state.stationId = "";
   state.metadata = null;
   clearOptions(els.stationList);
   clearOptions(els.sweepSelect);
   els.fieldChipStrip.innerHTML = "";
-  els.timelineList.innerHTML = "";
+  renderTimeline();
   renderRows(els.metadata, []);
   els.currentStation.textContent = "-";
   els.currentTime.textContent = "-";
   els.currentField.textContent = "-";
   els.currentSweep.textContent = "-";
-  state.canvas.image = null;
+  cancelCanvasImage();
+  els.saveLink.removeAttribute("href");
+  els.foldedLegend.hidden = true;
+  els.reflectivityMode.options[0].textContent = "Auto";
   resetSectionSelection();
-  drawCanvas();
   updateTitle();
 }
 
 async function scanDirectory() {
+  state.catalogRequest?.abort();
+  const request = new AbortController();
+  state.catalogRequest = request;
   try {
     setStatus("Building radar catalog...");
     const directory = els.directory.value.trim();
-    const payload = await fetchJson(`/api/catalog?dir=${encodeURIComponent(directory)}`);
+    const payload = await fetchJson(`/api/catalog?dir=${encodeURIComponent(directory)}`, request.signal);
+    if (request.signal.aborted) {
+      return;
+    }
     state.directory = payload.directory;
     state.catalog = payload.catalog;
     els.directory.value = payload.directory;
     state.stationFilter = "";
     els.stationSearch.value = "";
-    renderStationList();
+    const stationId = renderStationList();
     els.directoryHint.textContent = `${state.catalog.stations.length} stations discovered`;
     if (!state.catalog.stations.length) {
       clearWorkspace();
       setStatus("No supported radar files found.", true);
       return;
     }
-    await selectStation(state.stationId);
+    await selectStation(stationId);
   } catch (error) {
-    clearWorkspace();
-    setStatus(error.message, true);
+    if (!request.signal.aborted) {
+      clearWorkspace();
+      setStatus(error.message, true);
+    }
+  } finally {
+    if (state.catalogRequest === request) {
+      state.catalogRequest = null;
+    }
   }
 }
 
@@ -1054,8 +1139,8 @@ els.sectionToggleButton.addEventListener("click", () => {
     openSectionPanel(false);
     return;
   }
-  if (state.section.objectUrl) {
-    openSectionPanel(true);
+  if (sectionReady()) {
+    showSection();
     return;
   }
   beginSectionPicking(true);
@@ -1063,27 +1148,45 @@ els.sectionToggleButton.addEventListener("click", () => {
 els.sectionCloseButton.addEventListener("click", () => {
   openSectionPanel(false);
 });
-els.drawerScrim.addEventListener("click", () => {
-  openControls(false);
-  openSectionPanel(false);
+function closeDrawers() {
+  if (state.ui.controlsOpen) {
+    openControls(false);
+    els.controlsToggleButton.focus();
+  } else if (state.ui.sectionOpen) {
+    openSectionPanel(false);
+    els.sectionToggleButton.focus();
+  }
+}
+
+els.drawerScrim.addEventListener("click", closeDrawers);
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeDrawers();
+  }
 });
 
 els.scanButton.addEventListener("click", scanDirectory);
+els.directory.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    scanDirectory();
+  }
+});
 els.stationSearch.addEventListener("input", (event) => {
   state.stationFilter = event.target.value.trim();
-  renderStationList();
+  const selected = renderStationList();
+  if (selected && selected !== state.stationId) {
+    selectStation(selected);
+  }
 });
 els.stationList.addEventListener("change", (event) => {
-  if (!event.target.value) {
+  if (!event.target.value || (event.target.value === state.stationId && (state.metadata || state.metadataRequest))) {
     return;
   }
   selectStation(event.target.value);
 });
-els.sweepSelect.addEventListener("change", async () => {
-  refreshPlot();
-  if (shouldRefreshSection()) {
-    await refreshSection();
-  }
+els.sweepSelect.addEventListener("change", refreshPlot);
+[els.reflectivityMode, els.missingColor, els.underColor, els.hideFolded].forEach((control) => {
+  control.addEventListener("change", refreshProducts);
 });
 els.mapToggle.addEventListener("change", () => {
   if (state.section.mode && els.mapToggle.checked) {
@@ -1112,11 +1215,14 @@ els.sectionModeToggle.addEventListener("change", (event) => {
 els.sectionPickButton.addEventListener("click", () => {
   beginSectionPicking(true);
 });
-els.sectionOpenButton.addEventListener("click", () => {
+function showSection() {
   if (state.section.objectUrl) {
     openSectionPanel(true);
+  } else {
+    refreshSection();
   }
-});
+}
+els.sectionOpenButton.addEventListener("click", showSection);
 els.sectionClearInlineButton.addEventListener("click", () => {
   resetSectionSelection();
   setStatus("Section selection cleared.");
@@ -1151,45 +1257,63 @@ els.canvas.addEventListener("wheel", (event) => {
   applyZoom(event.clientX, event.clientY, factor);
 }, { passive: false });
 
-els.canvas.addEventListener("mousedown", (event) => {
-  if (!state.canvas.image) {
+// Pointer events retain fractional CSS coordinates. Mouse click events
+// round them to whole pixels, which can shift a transect by several gates.
+els.canvas.addEventListener("pointerdown", (event) => {
+  if (!state.canvas.image || !event.isPrimary || event.button !== 0) {
     return;
   }
+  els.canvas.setPointerCapture(event.pointerId);
   state.canvas.dragging = true;
   state.canvas.dragMoved = false;
+  state.canvas.pendingPick = null;
   state.canvas.dragStartX = event.clientX;
   state.canvas.dragStartY = event.clientY;
   state.canvas.dragOffsetX = state.canvas.offsetX;
   state.canvas.dragOffsetY = state.canvas.offsetY;
 });
 
-window.addEventListener("mousemove", (event) => {
-  if (!state.canvas.dragging) {
+els.canvas.addEventListener("pointermove", (event) => {
+  if (!state.canvas.dragging || !event.isPrimary) {
     return;
   }
-  if (Math.abs(event.clientX - state.canvas.dragStartX) > 3 || Math.abs(event.clientY - state.canvas.dragStartY) > 3) {
-    state.canvas.dragMoved = true;
+  const dx = event.clientX - state.canvas.dragStartX;
+  const dy = event.clientY - state.canvas.dragStartY;
+  if (!state.canvas.dragMoved && Math.hypot(dx, dy) <= 3) {
+    return;
   }
-  state.canvas.offsetX = state.canvas.dragOffsetX + (event.clientX - state.canvas.dragStartX);
-  state.canvas.offsetY = state.canvas.dragOffsetY + (event.clientY - state.canvas.dragStartY);
+  state.canvas.dragMoved = true;
+  state.canvas.offsetX = state.canvas.dragOffsetX + dx;
+  state.canvas.offsetY = state.canvas.dragOffsetY + dy;
   constrainCanvasView();
   drawCanvas();
 });
 
-window.addEventListener("mouseup", () => {
+els.canvas.addEventListener("lostpointercapture", () => {
   state.canvas.dragging = false;
 });
 
-els.canvas.addEventListener("click", (event) => {
+els.canvas.addEventListener("pointerup", (event) => {
+  if (!event.isPrimary || !state.canvas.dragging) {
+    return;
+  }
+  state.canvas.dragging = false;
   if (!state.section.mode || !state.canvas.image || state.canvas.dragMoved) {
     return;
   }
-  const point = clientToRadarKm(event.clientX, event.clientY);
-  if (!point) {
+  state.canvas.pendingPick = clientToRadarKm(event.clientX, event.clientY);
+  if (!state.canvas.pendingPick) {
     setStatus("Click inside the radar data square to place section endpoints.", true);
-    return;
   }
-  pickSectionPoint(point);
+});
+
+// Wait for the completed tap. Opening the drawer on pointerup can send
+// the subsequent touch-generated click to the scrim and close it again.
+els.canvas.addEventListener("click", () => {
+  if (state.section.mode && state.canvas.pendingPick) {
+    pickSectionPoint(state.canvas.pendingPick);
+    state.canvas.pendingPick = null;
+  }
 });
 
 els.canvas.addEventListener("dblclick", () => {
@@ -1200,12 +1324,16 @@ els.canvas.addEventListener("dblclick", () => {
   drawCanvas();
 });
 
-window.addEventListener("resize", () => {
-  if (state.canvas.image) {
-    resetCanvasView();
-    constrainCanvasView();
-  }
+// Narrow displays can reflow the title and controls without a window
+// resize. Refit when the actual canvas changes size.
+function resizeCanvas() {
+  resetCanvasView();
   drawCanvas();
-});
+}
+
+window.addEventListener("resize", resizeCanvas);
+if (window.ResizeObserver) {
+  new ResizeObserver(resizeCanvas).observe(els.canvas);
+}
 
 scanDirectory();

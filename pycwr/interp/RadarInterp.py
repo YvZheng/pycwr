@@ -1,10 +1,13 @@
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
+from importlib.util import find_spec
 import json
 import multiprocessing as mp
 import os
 from pathlib import Path
 import re
+import warnings
 
 try:
     import tomllib
@@ -21,52 +24,28 @@ import xarray as xr
 from scipy import spatial
 
 from ..configure.config import cfg
-from ..configure.default_config import CINRAD_COLORMAP, CINRAD_field_normvar
+from ..configure.default_config import (
+    CINRAD_COLORMAP as CINRAD_COLORMAP,
+    CINRAD_field_normvar as CINRAD_field_normvar,
+)
+from ..configure._color_tables import NAME_MAP, TABLES
 from ..core.RadarProduct import (
     PRODUCT_REFERENCE_NOTES,
     derive_cr as _derive_cr_impl,
     derive_et as _derive_et_impl,
     derive_vil as _derive_vil_impl,
 )
+from ..core.RadarGridC import get_CAPPI_3d, get_CR_xy as _get_cr_xy
 from ..core.transforms import cartesian_xyz_to_antenna
 from ..io import read_auto
-from ..io.util import get_radar_info
-
-try:
-    from ..core.RadarGridC import get_CAPPI_3d
-except ImportError:
-    from ..core.RadarGrid import get_CAPPI_3d
+from ..io.util import UnknownStationError, _is_cc_model, _prepare_for_read, _unpack_from_buf, get_radar_info
 
 
 _FILENAME_TIME_RE = re.compile(r"(\d{14})")
 _REFERENCE_CANVAS_PX = (920, 790)
-_REFERENCE_CR_BOUNDS = np.arange(-5.0, 70.0, 5.0, dtype=np.float64)
-_REFERENCE_CR_TICKS = _REFERENCE_CR_BOUNDS.copy()
-_REFERENCE_CR_COLORS = [
-    (0 / 255.0, 172 / 255.0, 164 / 255.0),
-    (192 / 255.0, 192 / 255.0, 254 / 255.0),
-    (122 / 255.0, 114 / 255.0, 238 / 255.0),
-    (30 / 255.0, 38 / 255.0, 208 / 255.0),
-    (166 / 255.0, 252 / 255.0, 168 / 255.0),
-    (0 / 255.0, 234 / 255.0, 0 / 255.0),
-    (16 / 255.0, 146 / 255.0, 26 / 255.0),
-    (252 / 255.0, 244 / 255.0, 100 / 255.0),
-    (200 / 255.0, 200 / 255.0, 2 / 255.0),
-    (140 / 255.0, 140 / 255.0, 0 / 255.0),
-    (254 / 255.0, 172 / 255.0, 172 / 255.0),
-    (254 / 255.0, 100 / 255.0, 92 / 255.0),
-    (238 / 255.0, 2 / 255.0, 48 / 255.0),
-    (212 / 255.0, 142 / 255.0, 254 / 255.0),
-]
-_REFERENCE_FONT_CANDIDATES = (
-    "Noto Sans CJK JP",
-    "Noto Sans CJK SC",
-    "SimHei",
-    "Microsoft YaHei",
-    "WenQuanYi Zen Hei",
-    "Arial Unicode MS",
-    "DejaVu Sans",
-)
+_REFERENCE_CR_TICKS = np.asarray(TABLES["reflectivity"].levels, dtype=float)
+_REFERENCE_CR_BOUNDS = np.append(_REFERENCE_CR_TICKS, _REFERENCE_CR_TICKS[-1] + 5.0)
+_REFERENCE_CR_COLORS = TABLES["reflectivity"].colors
 _PRODUCT_REFERENCE_NOTES = PRODUCT_REFERENCE_NOTES
 
 def get_weight(dist, r, method="barnes"):
@@ -297,7 +276,7 @@ def _coerce_field_range_mode(field_names, field_range_mode, network_cfg=None):
     field_names = _coerce_field_names(field_names, network_cfg=network_cfg)
     if field_range_mode is None:
         field_range_mode = _resolve_network_value("field_range_mode", None, network_cfg=network_cfg)
-    field_modes = {field_name: "aligned" for field_name in field_names}
+    field_modes = {name: "native" if name == "dBZ" else "aligned" for name in field_names}
     if isinstance(field_range_mode, str):
         for field_name in field_names:
             field_modes[field_name] = field_range_mode
@@ -305,8 +284,6 @@ def _coerce_field_range_mode(field_names, field_range_mode, network_cfg=None):
         for field_name in field_names:
             if field_name in field_range_mode:
                 field_modes[field_name] = str(field_range_mode[field_name])
-    if "dBZ" in field_modes and field_modes["dBZ"] == "aligned":
-        field_modes["dBZ"] = "native"
     for field_name, range_mode in field_modes.items():
         if range_mode not in ("aligned", "native"):
             raise ValueError("range_mode for %s must be 'aligned' or 'native'." % field_name)
@@ -347,17 +324,46 @@ def _radar_supports_dualpol_qc(prd):
     return True
 
 
-def _get_prd_station_info(prd):
-    """Extract radar site latitude, longitude, and altitude from PRD metadata."""
-    scan_info = getattr(prd, "scan_info", None)
-    if scan_info is None:
-        raise ValueError("Radar object does not provide scan_info.")
-    altitude = float(scan_info["altitude"].values) if "altitude" in scan_info else 0.0
-    return (
-        float(scan_info["latitude"].values),
-        float(scan_info["longitude"].values),
-        altitude,
-    )
+def _read_station_info(path):
+    """Read only the site header before the worker decodes the complete volume."""
+    with _prepare_for_read(path) as stream:
+        header = stream.read(256)
+    if header[:4] == b"RSTM":
+        phased_array = header[8:12] == b"\x10\x00\x00\x00"
+        if phased_array:
+            from ..io.BaseDataProtocol.PAProtocol import dtype_PA as protocol
+        else:
+            from ..io.BaseDataProtocol.WSR98DProtocol import dtype_98D as protocol
+        site, _ = _unpack_from_buf(header, protocol.SiteConfigurationBlockPos,
+                                   protocol.BaseDataHeader["SiteConfigurationBlock"])
+        if phased_array:
+            from ..io.PAFile import _pa_site
+            return _pa_site(site)
+        return site["Latitude"], site["Longitude"], site["Height"]
+    if _is_cc_model(header[116:136]):
+        from ..io.BaseDataProtocol.CCProtocol import dtype_cc
+        site, _ = _unpack_from_buf(header, dtype_cc.HeaderSize1_pos, dtype_cc.BaseDataHeader["RadarHeader1"])
+        return site["lLatitudeValue"] / 3600000., site["lLongitudeValue"] / 3600000., site["lHeight"] / 1000.
+    if header[100:109] in (b"CINRAD/SC", b"CINRAD/CD"):
+        from ..io.BaseDataProtocol.SCProtocol import dtype_sc
+        from ..io.SCFile import _sc_site
+        site, _ = _unpack_from_buf(header, dtype_sc.RadarSitePos, dtype_sc.BaseDataHeader["RadarSite"])
+        return _sc_site(site)[:3]
+    # SAB files have no coordinates of their own.
+    return get_radar_info(path)[:3]
+
+
+def _target_time_utc(target_time):
+    """Match the naive UTC timestamps encoded in CINRAD filenames."""
+    if target_time is None:
+        raise ValueError("target_time is required.")
+    if isinstance(target_time, str):
+        if target_time.endswith("Z"):
+            target_time = target_time[:-1] + "+00:00"
+        target_time = datetime.fromisoformat(target_time)
+    if target_time.tzinfo is not None:
+        target_time = target_time.astimezone(timezone.utc).replace(tzinfo=None)
+    return target_time
 
 
 def parse_radar_time_from_filename(path):
@@ -369,26 +375,29 @@ def parse_radar_time_from_filename(path):
 
 
 def discover_radar_files(radar_dirs, pattern="*.bin*"):
-    """Collect candidate radar files under each configured radar directory."""
+    """Keep a station per directory, using full paths for repeated directory names."""
     if not radar_dirs:
         raise ValueError("radar_dirs must contain at least one directory.")
-    radar_files = {}
+    candidates = {}
     for radar_dir in radar_dirs:
         directory = Path(radar_dir)
         if not directory.is_dir():
             continue
         matches = sorted(path for path in directory.glob(pattern) if path.is_file())
         if matches:
-            radar_files[directory.name] = matches
-    return radar_files
+            candidates.setdefault(directory.resolve(), (directory.name, matches))
+    # Different stations often share a trailing date directory. Never let
+    # one station replace another or count a repeated path twice.
+    counts = Counter(name for name, _ in candidates.values())
+    return {
+        name if counts[name] == 1 else str(path): matches
+        for path, (name, matches) in candidates.items()
+    }
 
 
 def select_radar_files(radar_dirs, target_time, tolerance_minutes=10, pattern="*.bin*"):
-    """Select the nearest-in-time file from each radar directory."""
-    if target_time is None:
-        raise ValueError("target_time is required.")
-    if isinstance(target_time, str):
-        target_time = datetime.fromisoformat(target_time)
+    """Select the nearest file in each directory, interpreting naive times as UTC."""
+    target_time = _target_time_utc(target_time)
     tolerance_seconds = float(tolerance_minutes) * 60.0
     selected = []
     for radar_id, files in discover_radar_files(radar_dirs, pattern=pattern).items():
@@ -505,14 +514,25 @@ def _validate_network_field_names(field_names):
             )
 
 
-def _resolve_plot_output_dir(plot_output_dir, output_path, output_dir):
+def _resolve_plot_output_dir(plot_output_dir, output_path, output_dir, plot=None, reference_cr=False):
+    if plot is False:
+        return None
     if plot_output_dir is not None:
         return str(plot_output_dir)
+    if output_path is None and output_dir is None:
+        if plot:
+            raise ValueError("plot=True requires plot_output_dir, output_path or a configured output_dir.")
+        return None
+    if plot is None and (find_spec("matplotlib") is None or (reference_cr and find_spec("cartopy") is None)):
+        warnings.warn(
+            "Skipping automatic network plots because plotting dependencies are unavailable. "
+            "Install pycwr[full] for plots or pass plot=False for data only.",
+            UserWarning, stacklevel=3,
+        )
+        return None
     if output_path is not None:
         return str(Path(output_path).parent)
-    if output_dir is not None:
-        return str(output_dir)
-    return None
+    return str(output_dir)
 
 
 def _dBZ_to_linear(dbz):
@@ -745,12 +765,12 @@ def _circle_lonlat(lon, lat, radius_m, npts=180):
     return lons, lats
 
 
-def _save_figure(fig, output_path, dpi=180, bbox_inches="tight"):
+def _save_figure(fig, output_path, dpi=180, bbox_inches="tight", *, transparent=None):
     import matplotlib.pyplot as plt
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_kwargs = {"dpi": dpi}
+    save_kwargs = {"dpi": dpi, "transparent": transparent}
     if bbox_inches is not None:
         save_kwargs["bbox_inches"] = bbox_inches
     fig.savefig(str(output_path), **save_kwargs)
@@ -761,18 +781,16 @@ def _save_figure(fig, output_path, dpi=180, bbox_inches="tight"):
 def _get_reference_font():
     from matplotlib import font_manager
 
-    available = {font.name for font in font_manager.fontManager.ttflist}
-    family = next((name for name in _REFERENCE_FONT_CANDIDATES if name in available), "DejaVu Sans")
-    return font_manager.FontProperties(family=family)
+    from ..draw._plot_core import cjk_font_name
+
+    return font_manager.FontProperties(family=cjk_font_name() or "DejaVu Sans")
 
 
-def _build_reference_cr_colormap():
-    from matplotlib.colors import BoundaryNorm, ListedColormap
+def _build_reference_cr_colormap(**color_options):
+    from ..draw.colors import get_color_scale
 
-    cmap = ListedColormap(_REFERENCE_CR_COLORS, name="reference_cr")
-    cmap.set_bad((1.0, 1.0, 1.0, 0.0))
-    norm = BoundaryNorm(_REFERENCE_CR_BOUNDS, cmap.N, clip=True)
-    return cmap, norm
+    scale = get_color_scale("CR", **color_options)
+    return scale.cmap, scale.norm
 
 
 def _resolve_reference_canvas(plot_canvas_px=None):
@@ -799,9 +817,11 @@ def _format_reference_time(target_time):
 
 def _draw_reference_colorbar(fig, cmap, norm, font_properties):
     from matplotlib.colorbar import ColorbarBase
+    from matplotlib.patches import Rectangle
 
     nd_ax = fig.add_axes([0.045, 0.565, 0.02, 0.04])
-    nd_ax.set_facecolor("white")
+    # savefig(transparent=True) hides Axes patches, including a coloured ND swatch.
+    nd_ax.add_patch(Rectangle((0, 0), 1, 1, facecolor=cmap(np.nan), edgecolor="none"))
     for spine in nd_ax.spines.values():
         spine.set_visible(True)
         spine.set_linewidth(0.8)
@@ -824,17 +844,20 @@ def _draw_reference_colorbar(fig, cmap, norm, font_properties):
         cax,
         cmap=cmap,
         norm=norm,
-        boundaries=_REFERENCE_CR_BOUNDS,
-        ticks=_REFERENCE_CR_TICKS,
+        boundaries=norm.boundaries,
+        ticks=norm.table.levels,
         orientation="vertical",
     )
     cbar.ax.invert_yaxis()
     cbar.ax.tick_params(length=0, labelsize=10)
-    cbar.ax.set_yticklabels([str(int(value)) for value in _REFERENCE_CR_TICKS], fontproperties=font_properties)
+    labels = [f"{value:g}" for value in norm.table.levels]
+    labels[-1] = "≥" + labels[-1]
+    cbar.ax.set_yticklabels(labels, fontproperties=font_properties)
     return cbar
 
 
-def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canvas_px=None):
+def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canvas_px=None,
+                             *, transparent=None, **color_options):
     import matplotlib.pyplot as plt
 
     from cartopy.mpl.ticker import LatitudeFormatter, LongitudeFormatter
@@ -847,7 +870,7 @@ def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canv
 
     width_px, height_px = _resolve_reference_canvas(plot_canvas_px=plot_canvas_px)
     font_properties = _get_reference_font()
-    cmap, norm = _build_reference_cr_colormap()
+    cmap, norm = _build_reference_cr_colormap(**color_options)
     dpi = 100
     fig = plt.figure(dpi=dpi, facecolor="white")
     fig.set_size_inches((width_px + 1e-3) / dpi, (height_px + 1e-3) / dpi, forward=True)
@@ -867,6 +890,10 @@ def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canv
     )
 
     extent = [float(np.min(lon)), float(np.max(lon)), float(np.min(lat)), float(np.max(lat))]
+    for axis, bound in ((0, 180.), (2, 90.)):
+        if extent[axis] == extent[axis + 1]:
+            center = extent[axis]
+            extent[axis:axis + 2] = [max(-bound, center - 0.005), min(bound, center + 0.005)]
     ax.set_extent(extent, crs=ccrs.PlateCarree())
     shp_info = get_cn_shp_info()
     ax.add_feature(
@@ -880,8 +907,8 @@ def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canv
         zorder=4,
         alpha=0.9,
     )
-    grid_x = np.arange(np.floor(extent[0]), np.floor(extent[1]) + 1.0, 1.0)
-    grid_y = np.arange(np.floor(extent[2]), np.floor(extent[3]) + 1.0, 1.0)
+    grid_x = np.arange(np.ceil(extent[0]), np.floor(extent[1]) + 1.0, 1.0)
+    grid_y = np.arange(np.ceil(extent[2]), np.floor(extent[3]) + 1.0, 1.0)
     gridliner = ax.gridlines(
         crs=ccrs.PlateCarree(),
         draw_labels=False,
@@ -941,7 +968,7 @@ def _plot_reference_cr_field(lon, lat, data, target_time, output_path, plot_canv
         color="#222222",
     )
     mesh.set_rasterized(True)
-    return _save_figure(fig, output_path, dpi=dpi, bbox_inches=None)
+    return _save_figure(fig, output_path, dpi=dpi, bbox_inches=None, transparent=transparent)
 
 
 def plot_network_overview(selected_radars, worker_results, lon_min, lon_max, lat_min, lat_max, output_path, field_name="dBZ"):
@@ -978,27 +1005,45 @@ def plot_network_overview(selected_radars, worker_results, lon_min, lon_max, lat
     return _save_figure(fig, output_path)
 
 
-def _plot_2d_field(lon, lat, data, title, output_path, cmap="viridis", vmin=None, vmax=None):
+def _plot_product_mesh(ax, lon, lat, data, field, **color_options):
+    from ..draw.colors import get_color_scale
+
+    if field.casefold() not in NAME_MAP:
+        mesh = ax.pcolormesh(lon, lat, data, shading="auto", cmap="viridis")
+        ax.figure.colorbar(mesh, ax=ax, shrink=0.9)
+        return mesh
+    scale = get_color_scale(field, **color_options)
+    # Echo tops in a network Dataset are metres. Table 5 uses kilometres.
+    if scale.name == "echo_top":
+        data = np.asanyarray(data) / 1000.0
+    mesh = ax.pcolormesh(lon, lat, data, shading="auto", cmap=scale.cmap, norm=scale.norm)
+    bar = ax.figure.colorbar(mesh, ax=ax, shrink=0.9, label=scale.units, ticks=scale.ticks)
+    bar.ax.set_yticklabels(scale.ticklabels)
+    return mesh
+
+
+def _plot_2d_field(lon, lat, data, title, output_path, *, transparent=None, **color_options):
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(8, 6))
-    mesh = ax.pcolormesh(lon, lat, np.asarray(data, dtype=np.float64), shading="auto", cmap=cmap, vmin=vmin, vmax=vmax)
-    fig.colorbar(mesh, ax=ax, shrink=0.9)
+    _plot_product_mesh(ax, lon, lat, data, title, **color_options)
     ax.set_xlabel("Longitude")
     ax.set_ylabel("Latitude")
     ax.set_title(title)
     ax.grid(True, alpha=0.2, linestyle=":")
-    return _save_figure(fig, output_path)
+    return _save_figure(fig, output_path, transparent=transparent)
 
 
-def plot_network_level_diagnostic(lon, lat, level_height, cappi, coverage_count, blind_mask, output_path, field_title="CAPPI"):
+def plot_network_level_diagnostic(
+    lon, lat, level_height, cappi, coverage_count, blind_mask, output_path, field_title="CAPPI",
+    *, missing_color="white", under_color="white", reflectivity_mode="precipitation",
+    transparent=None,
+):
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-    dbz_range = CINRAD_field_normvar.get("dBZ", (0.0, 75.0))
-    mesh = axes[0].pcolormesh(lon, lat, np.asarray(cappi, dtype=np.float64), shading="auto",
-                              cmap=CINRAD_COLORMAP.get("dBZ", "turbo"), vmin=dbz_range[0], vmax=dbz_range[1])
-    fig.colorbar(mesh, ax=axes[0], shrink=0.9, label="dBZ")
+    _plot_product_mesh(axes[0], lon, lat, cappi, field_title, missing_color=missing_color,
+                       under_color=under_color, reflectivity_mode=reflectivity_mode)
     axes[0].set_title("%s %.0f m" % (field_title, level_height))
     blind_numeric = np.where(np.asarray(blind_mask, dtype=bool), 0.0, np.asarray(coverage_count, dtype=np.float64))
     mesh_cov = axes[1].pcolormesh(lon, lat, blind_numeric, shading="auto", cmap="viridis", vmin=0.0)
@@ -1010,7 +1055,7 @@ def plot_network_level_diagnostic(lon, lat, level_height, cappi, coverage_count,
         ax.set_xlabel("Longitude")
         ax.set_ylabel("Latitude")
         ax.grid(True, alpha=0.2, linestyle=":")
-    return _save_figure(fig, output_path)
+    return _save_figure(fig, output_path, transparent=transparent)
 
 
 def grid_single_radar_to_latlon_3d(
@@ -1056,15 +1101,16 @@ def grid_single_radar_to_latlon_3d(
     valid_source = [values[np.isfinite(values) & (values != fillvalue)] for values in vol_value]
     valid_source = [values for values in valid_source if values.size]
     if not valid_source:
-        return np.full_like(grid_value, float(fillvalue), dtype=np.float64)
-    source_min = min(float(np.min(values)) for values in valid_source)
-    source_max = max(float(np.max(values)) for values in valid_source)
-    tolerance = max(1e-6, 1e-6 * max(abs(source_min), abs(source_max), 1.0))
-    invalid_mask = np.isfinite(grid_value) & (
-        (grid_value < (source_min - tolerance)) | (grid_value > (source_max + tolerance))
-    )
-    if np.any(invalid_mask):
-        grid_value = np.where(invalid_mask, float(fillvalue), grid_value)
+        grid_value = np.full_like(grid_value, float(fillvalue), dtype=np.float64)
+    else:
+        source_min = min(float(np.min(values)) for values in valid_source)
+        source_max = max(float(np.max(values)) for values in valid_source)
+        tolerance = max(1e-6, 1e-6 * max(abs(source_min), abs(source_max), 1.0))
+        invalid_mask = np.isfinite(grid_value) & (
+            (grid_value < (source_min - tolerance)) | (grid_value > (source_max + tolerance))
+        )
+        if np.any(invalid_mask):
+            grid_value = np.where(invalid_mask, float(fillvalue), grid_value)
     if return_metadata:
         actual_max_range_km = max(float(ranges[-1]) for ranges in vol_range) / 1000.0
         actual_max_range_km_by_sweep = [float(ranges[-1]) / 1000.0 for ranges in vol_range]
@@ -1100,14 +1146,7 @@ def grid_single_radar_cr_to_latlon(
     vol_azimuth, vol_range, fix_elevation, vol_value, radar_height, _, _ = prd.vol
     local_x = np.asarray(grid_x, dtype=np.float64) - float(radar_x)
     local_y = np.asarray(grid_y, dtype=np.float64) - float(radar_y)
-    from ..core.RadarGrid import get_CR_xy as py_get_cr_xy
-
-    try:
-        from ..core.RadarGridC import get_CR_xy as cy_get_cr_xy
-        get_cr_xy = cy_get_cr_xy
-    except ImportError:
-        get_cr_xy = py_get_cr_xy
-    grid_value = get_cr_xy(
+    grid_value = _get_cr_xy(
         vol_azimuth,
         vol_range,
         np.asarray(fix_elevation, dtype=np.float64),
@@ -1715,12 +1754,23 @@ def run_radar_network_3d(
     pattern=None,
     lon_0=None,
     lat_0=None,
+    *,
+    plot=None,
+    missing_color="white",
+    under_color="white",
+    reflectivity_mode="precipitation",
+    transparent=None,
 ):
-    """Run the full 3D radar network workflow and optionally write netCDF output."""
-    if isinstance(target_time, str):
-        target_time = datetime.fromisoformat(target_time)
-    if target_time is None:
-        raise ValueError("target_time is required.")
+    """Build a 3D radar mosaic for a UTC target time, optionally writing NetCDF.
+
+    Pass plot=False to disable all plots. By default an output path also
+    enables plots if the plotting dependencies are installed. An explicit
+    plot_output_dir or plot=True requests plots even in a minimal installation.
+    plot_overview controls only the coverage overview.
+    Product images use an opaque canvas by default. The missing and
+    below-threshold gate colours can be set independently of the canvas.
+    """
+    target_time = _target_time_utc(target_time)
 
     network_cfg = load_network_config(config_path) if config_path is not None else getattr(cfg, "network", None)
     radar_dirs = _resolve_network_value("radar_dirs", radar_dirs, network_cfg=network_cfg)
@@ -1756,6 +1806,7 @@ def run_radar_network_3d(
     )
     qc_clear_air_max_snr = _resolve_network_value("qc_clear_air_max_snr", qc_clear_air_max_snr, network_cfg=network_cfg)
     output_products = _coerce_output_products(output_products, network_cfg=network_cfg)
+    plot = _resolve_network_value("plot", plot, network_cfg=network_cfg)
     plot_overview = _resolve_network_value("plot_overview", plot_overview, network_cfg=network_cfg)
     plot_style = _resolve_network_value("plot_style", plot_style, network_cfg=network_cfg) or "reference"
     plot_canvas_px = _resolve_network_value("plot_canvas_px", plot_canvas_px, network_cfg=network_cfg)
@@ -1776,7 +1827,6 @@ def run_radar_network_3d(
     et_threshold_dbz = _resolve_network_value("et_threshold_dbz", et_threshold_dbz, network_cfg=network_cfg)
     field_names = _coerce_field_names(field_names, network_cfg=network_cfg)
     _validate_network_field_names(field_names)
-    field_range_mode = _coerce_field_range_mode(field_names, field_range_mode, network_cfg=network_cfg)
     output_dir = _resolve_network_value("output_dir", None, network_cfg=network_cfg)
 
     if radar_dirs is None:
@@ -1813,10 +1863,12 @@ def run_radar_network_3d(
     plot_style = str(plot_style).lower()
     if plot_style not in {"reference", "simple"}:
         raise ValueError("plot_style must be 'reference' or 'simple'.")
-    if ("CR" in output_products or "VIL" in output_products or "ET" in output_products or plot_height_levels.size > 0) and "dBZ" not in field_names:
+    reference_cr = plot_style == "reference" and "CR" in output_products
+    plot_dir = _resolve_plot_output_dir(plot_output_dir, output_path, output_dir, plot, reference_cr)
+    if (output_products or plot_height_levels.size) and "dBZ" not in field_names:
         field_names = list(field_names) + ["dBZ"]
-        field_range_mode = _coerce_field_range_mode(field_names, field_range_mode, network_cfg=network_cfg)
-    if plot_style == "reference" and ("CR" in output_products):
+    field_range_mode = _coerce_field_range_mode(field_names, field_range_mode, network_cfg=network_cfg)
+    if plot_dir is not None and reference_cr:
         _validate_reference_plot_resolution(lon_res_deg, lat_res_deg)
 
     if range_decay_m is None:
@@ -1837,14 +1889,13 @@ def run_radar_network_3d(
     station_info = []
     for item in selected_radars:
         try:
-            station_lat, station_lon, station_alt, _ = get_radar_info(item["path"])
-            station_info.append((float(station_lat), float(station_lon), float(station_alt)))
-        except Exception:
-            prd = read_auto(
-                item["path"],
-                effective_earth_radius=effective_earth_radius,
-            )
-            station_info.append(_get_prd_station_info(prd))
+            station = _read_station_info(item["path"])
+        except (UnknownStationError, FileNotFoundError) as exc:
+            raise ValueError(f"Missing radar location for {item['path']}. {exc}") from exc
+        lat, lon, alt = station
+        if not np.isfinite(station).all() or abs(lat) > 90 or abs(lon) > 180:
+            raise ValueError(f"Missing radar location or invalid site coordinates for {item['path']}.")
+        station_info.append(station)
     radar_lats = np.array([float(info[0]) for info in station_info], dtype=np.float64)
     radar_lons = np.array([float(info[1]) for info in station_info], dtype=np.float64)
     radar_alts = np.array([float(info[2]) for info in station_info], dtype=np.float64)
@@ -2172,7 +2223,6 @@ def run_radar_network_3d(
             }
 
     plot_files = {}
-    plot_dir = _resolve_plot_output_dir(plot_output_dir, output_path, output_dir)
     if plot_dir is not None:
         plot_dir = str(plot_dir)
         plot_suffix = plot_format.lstrip(".")
@@ -2186,6 +2236,8 @@ def run_radar_network_3d(
                 lat_max,
                 Path(plot_dir) / ("network_overview_%s.%s" % (target_time.strftime("%Y%m%d%H%M%S"), plot_suffix)),
             )
+        color_options = dict(missing_color=missing_color, under_color=under_color,
+                             reflectivity_mode=reflectivity_mode, transparent=transparent)
         for field_name in ("CR", "VIL", "ET"):
             if field_name in dataset:
                 plot_path = Path(plot_dir) / ("%s_%s.%s" % (field_name.lower(), target_time.strftime("%Y%m%d%H%M%S"), plot_suffix))
@@ -2197,19 +2249,11 @@ def run_radar_network_3d(
                         target_time,
                         plot_path,
                         plot_canvas_px=plot_canvas_px,
+                        **color_options,
                     )
                 else:
-                    cmap = CINRAD_COLORMAP.get("dBZ", "turbo") if field_name == "CR" else "viridis"
-                    value_range = CINRAD_field_normvar.get("dBZ", (0.0, 75.0)) if field_name == "CR" else (None, None)
                     plot_files[field_name] = _plot_2d_field(
-                        lon,
-                        lat,
-                        dataset[field_name].values,
-                        field_name,
-                        plot_path,
-                        cmap=cmap,
-                        vmin=value_range[0],
-                        vmax=value_range[1],
+                        lon, lat, dataset[field_name].values, field_name, plot_path, **color_options,
                     )
         for level_height in plot_height_levels:
             if level_heights.size == 0:
@@ -2232,6 +2276,7 @@ def run_radar_network_3d(
                 dataset["blind_mask"].isel(z=level_index).values.astype(bool),
                 Path(plot_dir) / ("level_%s_%s.%s" % (level_key, target_time.strftime("%Y%m%d%H%M%S"), plot_suffix)),
                 field_title=level_field_title,
+                **color_options,
             )
     dataset.attrs["output_products"] = json.dumps(output_products)
     dataset.attrs["coverage_policy"] = coverage_policy

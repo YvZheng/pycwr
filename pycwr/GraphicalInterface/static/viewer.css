@@ -58,6 +58,13 @@ button,
     transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
 }
 
+button:disabled,
+.save-link:not([href]) {
+    cursor: default;
+    opacity: 0.55;
+    pointer-events: none;
+}
+
 button:hover,
 .save-link:hover,
 .toolbar-button:hover,
@@ -79,10 +86,12 @@ summary:hover {
 
 .workspace {
     position: relative;
+    overflow: clip;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr) auto;
     gap: 0.45rem;
     height: 100vh;
+    height: 100dvh;
     padding: 0.45rem;
 }
 
@@ -257,7 +266,7 @@ summary:hover {
 
 .panel-card-fill {
     flex: 1;
-    min-height: 14rem;
+    min-height: 12rem;
 }
 
 .panel-card h3,
@@ -287,7 +296,7 @@ select {
 }
 
 #station-list {
-    min-height: 100%;
+    min-height: 5rem;
     flex: 1;
     font-family: var(--font-mono);
     font-size: 0.82rem;
@@ -295,8 +304,19 @@ select {
 
 .compact-grid {
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
     gap: 0.45rem;
+}
+
+.toggle-chip input {
+    margin: 0;
+    width: 1rem;
+    min-height: 1rem;
+}
+
+.drawer-content > * {
+    flex-shrink: 0;
 }
 
 .toggle-chip {
@@ -399,14 +419,13 @@ select {
     border: 1px solid rgba(24, 33, 44, 0.08);
     border-radius: 12px;
     background: linear-gradient(180deg, rgba(248, 250, 252, 0.98), rgba(236, 241, 246, 0.96));
-    padding: 0.22rem;
 }
 
 #plot-canvas {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
-    border: 1px solid var(--border-strong);
-    border-radius: 10px;
     background: #f8fafc;
     cursor: grab;
 }
@@ -419,31 +438,35 @@ select {
     cursor: crosshair;
 }
 
+#folded-legend::before {
+    display: inline-block;
+    content: "";
+    width: 0.8rem;
+    height: 0.8rem;
+    margin-right: 0.3rem;
+    vertical-align: text-bottom;
+    background: #7c007c;
+}
+
+/* Keep the tools outside the data area so axis labels remain visible. */
+.viewer-tools {
+    display: flex;
+    align-items: center;
+    flex-direction: row-reverse;
+    justify-content: space-between;
+    gap: 0.6rem;
+}
+
 .canvas-hud {
-    position: absolute;
-    right: 0.7rem;
-    bottom: 0.7rem;
-    padding: 0.18rem 0.45rem;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.84);
-    border: 1px solid rgba(24, 33, 44, 0.08);
     color: var(--muted);
-    font-size: 0.7rem;
+    font-size: 0.78rem;
 }
 
 .section-floating-hud {
-    position: absolute;
-    left: 0.7rem;
-    bottom: 0.7rem;
     display: flex;
     align-items: center;
+    min-width: 0;
     gap: 0.65rem;
-    max-width: min(46rem, calc(100% - 8rem));
-    padding: 0.4rem 0.55rem;
-    border: 1px solid rgba(24, 33, 44, 0.08);
-    border-radius: 14px;
-    background: rgba(255, 255, 255, 0.88);
-    backdrop-filter: blur(6px);
 }
 
 .section-floating-copy {
@@ -470,6 +493,7 @@ select {
 
 .section-floating-actions {
     display: flex;
+    flex-shrink: 0;
     flex-wrap: wrap;
     gap: 0.32rem;
 }
@@ -512,6 +536,10 @@ select {
     border: 1px solid var(--border);
     border-radius: 12px;
     background: linear-gradient(180deg, rgba(247, 250, 252, 0.98), rgba(236, 241, 246, 0.96));
+}
+
+.section-stage [hidden] {
+    display: none !important;
 }
 
 #section-image {
@@ -590,6 +618,10 @@ select {
     font-size: 0.8rem;
     color: var(--muted);
     white-space: nowrap;
+    min-width: 0;
+    max-width: 44vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .status-line.is-error {
@@ -615,6 +647,9 @@ select {
     .workspace {
         height: auto;
         min-height: 100vh;
+        min-height: 100dvh;
+        grid-template-rows: auto minmax(min(72vh, 115vw), 1fr) auto;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .topbar,
@@ -624,6 +659,10 @@ select {
 
     .topbar {
         align-items: stretch;
+    }
+
+    .topbar-primary {
+        flex-wrap: wrap;
     }
 
     .current-strip,
@@ -639,25 +678,40 @@ select {
         width: min(24rem, calc(100vw - 0.9rem));
     }
 
+    .control-drawer {
+        left: 0.45rem;
+    }
+
+    .section-drawer {
+        right: 0.45rem;
+    }
+
     .timeline-bar {
         display: flex;
         flex-direction: column;
         align-items: stretch;
     }
 
-    .status-line {
+    .status-line,
+    .section-floating-status {
+        line-height: 1.2;
+        min-height: 2.4em;
         white-space: normal;
+    }
+
+    .status-line {
+        overflow-wrap: anywhere;
+        max-width: none;
+    }
+
+    .canvas-hud {
+        display: none;
     }
 
     .section-floating-hud {
-        right: 0.7rem;
-        max-width: none;
+        flex: 1;
         flex-direction: column;
         align-items: stretch;
-    }
-
-    .section-floating-status {
-        white-space: normal;
     }
 }
 
@@ -667,6 +721,22 @@ select {
     }
 
     .current-chip {
+        flex: 1;
         min-width: calc(50% - 0.2rem);
+    }
+}
+
+@media (max-width: 360px) {
+    .compact-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .section-floating-actions .toolbar-button,
+    .topbar-actions .toolbar-button {
+        padding-inline: 0.4rem;
+    }
+
+    .timeline-controls {
+        flex-wrap: wrap;
     }
 }

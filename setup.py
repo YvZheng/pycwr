@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
+import os
 from pathlib import Path
+import sys
 
 from setuptools import Extension, find_namespace_packages, setup
 
 ROOT = Path(__file__).resolve().parent
-PACKAGE_ROOT = ROOT / "pycwr"
-RADAR_GRID_BASE = PACKAGE_ROOT / "core" / "RadarGridC"
-RADAR_GRID_MODULE_BASE = Path("pycwr") / "core" / "RadarGridC"
+EXTENSION_MODULES = ("pycwr.core.RadarGridC", "pycwr.io._codes")
 
 DISTNAME = "pycwr"
 AUTHOR = "pycwr developers"
@@ -14,26 +14,21 @@ AUTHOR_EMAIL = "YuZheng1206@outlook.com"
 URL = "https://github.com/YvZheng/pycwr"
 LICENSE = "PolyForm-Noncommercial-1.0.0"
 PYTHON_REQUIRES = ">=3.9"
-INSTALL_REQUIRES = [
-    "numpy",
-    "pandas<3; sys_platform != 'win32' or platform_machine != 'ARM64'",
-    "pandas>=3,<4; sys_platform == 'win32' and platform_machine == 'ARM64'",
-    "pyproj",
-    "scipy",
-    "xarray",
-    "netCDF4",
-    "easydict",
-]
+
+
+def _requirements(filename):
+    # The full pip file includes the base requirements, already in install_requires.
+    lines = (ROOT / filename).read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line and not line.startswith(("#", "-r "))]
+
+
+INSTALL_REQUIRES = _requirements("requirements-core.txt")
 EXTRAS_REQUIRE = {
-    "full": [
-        "matplotlib",
-        "cartopy",
-        "Flask>=3.0",
-        "arm_pyart>=2.1,<3; python_version >= '3.10'",
-        "xradar>=0.7; python_version >= '3.10'",
-    ],
+    "netcdf": ["netCDF4"],
+    "fast": ["indexed-bzip2>=2.1,<3"],
+    "full": _requirements("requirements-full.txt"),
 }
-DESCRIPTION = "pycwr 1.0.10: high-compatibility Chinese weather radar IO, geometry, QC, plotting, and compositing"
+DESCRIPTION = "Chinese weather radar I/O, geometry, QC, plotting and compositing"
 LONG_DESCRIPTION = (ROOT / "README.md").read_text(encoding="utf-8")
 PLATFORMS = ["Linux", "Mac OS-X", "Windows"]
 CLASSIFIERS = [
@@ -48,6 +43,7 @@ CLASSIFIERS = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Operating System :: OS Independent",
@@ -58,38 +54,35 @@ def _build_extensions():
     import numpy
 
     include_dirs = [numpy.get_include()]
-    c_source = RADAR_GRID_BASE.with_suffix(".c")
-    pyx_source = RADAR_GRID_BASE.with_suffix(".pyx")
     try:
         from Cython.Build import cythonize
     except ImportError:
         cythonize = None
 
-    # Cython embeds NumPy declarations that may differ between build targets.
-    if pyx_source.exists() and cythonize is not None:
-        extension = Extension(
-            "pycwr.core.RadarGridC",
-            [str(RADAR_GRID_MODULE_BASE.with_suffix(".pyx"))],
-            include_dirs=include_dirs,
-        )
-        return cythonize([extension], force=True, compiler_directives={"language_level": "3"}), include_dirs
+    # Strip local symbols only for default Linux builds. Keep custom debug flags.
+    compact = sys.platform.startswith("linux") and not (os.getenv("CFLAGS") or os.getenv("LDFLAGS"))
+    extensions = []
+    for name in EXTENSION_MODULES:
+        base = Path(*name.split("."))
+        pyx, source = base.with_suffix(".pyx"), base.with_suffix(".c")
+        if cythonize is not None and (ROOT / pyx).exists():
+            source = pyx
+        elif not (ROOT / source).exists() or (
+            (ROOT / pyx).exists() and (ROOT / source).stat().st_mtime_ns < (ROOT / pyx).stat().st_mtime_ns
+        ):
+            raise RuntimeError(f"Install Cython to regenerate {source} from {pyx}.")
+        extensions.append(Extension(name, [str(source)], include_dirs=include_dirs,
+                                    extra_compile_args=["-g0"] if compact else [],
+                                    extra_link_args=["-s"] if compact else []))
 
-    if not c_source.exists() or (
-        pyx_source.exists() and c_source.stat().st_mtime_ns < pyx_source.stat().st_mtime_ns
-    ):
-        raise RuntimeError("Install Cython to regenerate pycwr/core/RadarGridC.c from RadarGridC.pyx.")
-    extension = Extension(
-        "pycwr.core.RadarGridC", [str(RADAR_GRID_MODULE_BASE.with_suffix(".c"))], include_dirs=include_dirs
-    )
-    return [extension], include_dirs
-
-
-EXT_MODULES, INCLUDE_DIRS = _build_extensions()
+    if cythonize is not None:
+        extensions = cythonize(extensions, force=True, compiler_directives={"language_level": "3"})
+    return extensions
 
 
 setup(
     name=DISTNAME,
-    version="1.0.10",
+    version="1.1.0",
     author=AUTHOR,
     license=LICENSE,
     author_email=AUTHOR_EMAIL,
@@ -103,6 +96,8 @@ setup(
     platforms=PLATFORMS,
     classifiers=CLASSIFIERS,
     include_package_data=True,
+    # MANIFEST.in includes both sources for rebuilding from the sdist.
+    exclude_package_data={"": ["*.c", "*.pyx"]},
     package_data={
         "pycwr": [
             "data/*",
@@ -112,7 +107,6 @@ setup(
         ],
     },
     packages=find_namespace_packages(include=["pycwr", "pycwr.*"]),
-    ext_modules=EXT_MODULES,
-    include_dirs=INCLUDE_DIRS,
+    ext_modules=_build_extensions(),
     zip_safe=False,
 )

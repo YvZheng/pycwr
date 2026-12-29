@@ -1,23 +1,33 @@
+from dataclasses import replace
+import warnings
+
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import FuncFormatter
 
+# Historical module-level imports used by older plotting scripts.
 from ..configure.default_config import (
-    CINRAD_COLORMAP,
-    CINRAD_field_bins,
-    CINRAD_field_mapping,
-    CINRAD_field_normvar,
+    CINRAD_COLORMAP as CINRAD_COLORMAP,
+    CINRAD_field_bins as CINRAD_field_bins,
+    CINRAD_field_mapping as CINRAD_field_mapping,
+    CINRAD_field_normvar as CINRAD_field_normvar,
 )
 from ..core.transforms import antenna_vectors_to_cartesian, cartesian_to_geographic_aeqd
 from ._plot_core import (
-    _resolve_matplotlib_cmap,
+    add_colorbar,
+    array_field_name,
+    custom_gate_colors,
+    build_colormap,
+    color_options,
     CartesianReferenceOptions,
     ColorbarOptions,
     MapOptions,
     PlotStyle,
     add_cartesian_reference,
     as_numpy,
-    default_colorbar_label,
+    as_scalar,
+    default_colorbar_label as default_colorbar_label,
+    default_section_title,
     default_sweep_title,
     geographic_line_to_cartesian,
     lonlat_section_points,
@@ -37,6 +47,70 @@ def _require_mpl_axes(ax):
 
 def _require_cartopy_axes(ax):
     require_cartopy_axes(ax)
+
+
+def _section_options(interpolation, sample_spacing):
+    # Older radar objects may implement only the original extraction signature.
+    options = {}
+    if interpolation != "linear":
+        options["interpolation"] = interpolation
+    if sample_spacing is not None:
+        options["sample_spacing"] = sample_spacing
+    return options
+
+
+def _map_extent(extend, extent):
+    if extend is not None and extent is not None:
+        raise ValueError("Specify only one of extent and extend.")
+    return extent if extent is not None else extend
+
+
+def _vvp_background_sweep(retrieval, sweep, count):
+    """Match a radar background to its VVP retrieval unless explicitly overridden."""
+    source = getattr(retrieval, "attrs", {}).get("sweep")
+    if isinstance(source, (int, np.integer)) and not isinstance(source, bool) and -count <= source < count:
+        if sweep is None:
+            return int(source)
+        if isinstance(sweep, (int, np.integer)) and int(sweep) % count != int(source) % count:
+            warnings.warn(
+                f"VVP retrieval uses sweep {source}. The requested background uses sweep {sweep}.",
+                UserWarning, stacklevel=3,
+            )
+    elif sweep is None:
+        warnings.warn(
+            "Cannot verify the VVP retrieval sweep. Using sweep 0 for the background. "
+            "Set sweep explicitly to select a background.",
+            UserWarning, stacklevel=3,
+        )
+        return 0
+    return sweep
+
+
+def _vvp_background(ax, field, style, max_range_km, alpha):
+    """Keep missing markers behind measurements in the VVP scatter plot."""
+    x = np.asarray(field["x"].values, dtype=float) / 1000.0
+    y = np.asarray(field["y"].values, dtype=float) / 1000.0
+    data = np.asarray(field.values)
+    cmap, norm, _, _ = build_colormap(style, data=field)
+    valid = np.isfinite(x) & np.isfinite(y)
+    if max_range_km is not None:
+        valid &= np.hypot(x, y) <= float(max_range_km)
+    flags = getattr(norm, "flags", {})
+    # Adjacent markers often overlap. Draw the background first, then
+    # folds and finally observations, preserving acquisition order per group.
+    observed = np.isfinite(data)
+    if getattr(norm, "table", None) is not None:
+        observed &= np.ma.filled(norm(data), -1) >= 0
+    folded = ~observed & flags[1] if 1 in flags else False
+    points = np.concatenate((
+        np.flatnonzero(valid & ~(observed | folded)),
+        np.flatnonzero(valid & folded),
+        np.flatnonzero(valid & observed),
+    ))
+    if flags:
+        norm.flags = {code: mask.ravel()[points] for code, mask in flags.items()}
+    return ax.scatter(x.ravel()[points], y.ravel()[points], c=data.ravel()[points],
+                      s=8, cmap=cmap, norm=norm, linewidths=0.0, alpha=alpha, plotnonfinite=True)
 
 
 class Graph(object):
@@ -59,6 +133,7 @@ class Graph(object):
         cbar_ticklabels=None,
         clabel=None,
         continuously=False,
+        **options,
     ):
         return resolve_field_style(
             self.Radar,
@@ -74,6 +149,7 @@ class Graph(object):
             colorbar_ticks=cbar_ticks,
             colorbar_ticklabels=cbar_ticklabels,
             colorbar_label=clabel,
+            **options,
         )
 
     def plot_ppi(
@@ -112,6 +188,7 @@ class Graph(object):
             cbar_ticklabels=cbar_ticklabels,
             clabel=clabel,
             continuously=continuously,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(self.Radar, sweep_num)
@@ -151,6 +228,13 @@ class Graph(object):
     ):
         _require_mpl_axes(ax)
         field, field_key = resolve_field_data(self.Radar, sweep_num, field_name, range_mode=range_mode)
+        scan = getattr(self.Radar, "scan_info", None)
+        if as_scalar(getattr(scan, "scan_type", None)) == "ppi":
+            warnings.warn(
+                "Graph.plot_rhi displays one PPI sweep. For a vertical section, use "
+                "draw.plot_rhi(..., azimuth=...) or Graph.plot_vcs(...).",
+                UserWarning, stacklevel=2,
+            )
         style = self._field_style(
             sweep_num,
             field_key,
@@ -164,6 +248,7 @@ class Graph(object):
             cbar_ticklabels=cbar_ticklabels,
             clabel=clabel,
             continuously=continuously,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(self.Radar, sweep_num)
@@ -204,6 +289,9 @@ class Graph(object):
         labels=None,
         continuously=False,
         point_units="km",
+        *,
+        interpolation="linear",
+        sample_spacing=None,
         **kwargs
     ):
         _require_mpl_axes(ax)
@@ -221,6 +309,7 @@ class Graph(object):
             cbar_ticklabels=cbar_ticklabels,
             clabel=clabel,
             continuously=continuously,
+            **color_options(kwargs),
         )
         section = self.Radar.extract_section(
             start_xy,
@@ -228,9 +317,10 @@ class Graph(object):
             field_name=field_key,
             point_units=point_units,
             range_mode=range_mode,
+            **_section_options(interpolation, sample_spacing),
         )
         if title is None:
-            title = default_sweep_title(self.Radar, 0)
+            title = default_section_title(self.Radar, section)
         return plot_vertical_section(
             ax,
             section,
@@ -248,9 +338,9 @@ class Graph(object):
         self,
         ax,
         range_mode=None,
-        cmap=CINRAD_COLORMAP[CINRAD_field_mapping["dBZ"]],
-        min_max=CINRAD_field_normvar[CINRAD_field_mapping["dBZ"]],
-        cmap_bins=CINRAD_field_bins[CINRAD_field_mapping["dBZ"]],
+        cmap=None,
+        min_max=None,
+        cmap_bins=None,
         cbar=True,
         orientation="vertical",
         cbar_ticks=None,
@@ -272,18 +362,12 @@ class Graph(object):
         product_name = "CR" if range_mode == "aligned" else "CR_native"
         radar_data = self.Radar.product[product_name].values
         x, y = np.meshgrid(self.Radar.product[product_name].x_cr.values, self.Radar.product[product_name].y_cr.values, indexing="ij")
-        style = PlotStyle(
-            cmap=cmap,
-            value_range=min_max,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=cbar,
-                orientation=orientation,
-                label=clabel or "CR (dBZ)",
-                ticks=cbar_ticks,
-                ticklabels=cbar_ticklabels,
-            ),
+        style = resolve_field_style(
+            self.Radar, 0, "dBZ", radar_data, cmap=cmap, value_range=min_max,
+            bins=cmap_bins, continuous=continuously, colorbar_visible=cbar,
+            colorbar_orientation=orientation, colorbar_label=clabel or "CR (dBZ)",
+            colorbar_ticks=cbar_ticks, colorbar_ticklabels=cbar_ticklabels,
+            **color_options(kwargs),
         )
         return plot_cartesian(
             ax,
@@ -304,9 +388,9 @@ class Graph(object):
         ax,
         level_height=3000,
         range_mode=None,
-        cmap=CINRAD_COLORMAP[CINRAD_field_mapping["dBZ"]],
-        min_max=CINRAD_field_normvar[CINRAD_field_mapping["dBZ"]],
-        cmap_bins=CINRAD_field_bins[CINRAD_field_mapping["dBZ"]],
+        cmap=None,
+        min_max=None,
+        cmap_bins=None,
         cbar=True,
         orientation="vertical",
         cbar_ticks=None,
@@ -334,18 +418,12 @@ class Graph(object):
         )
         if title is None:
             title = "CAPPI %dm" % level_height
-        style = PlotStyle(
-            cmap=cmap,
-            value_range=min_max,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=cbar,
-                orientation=orientation,
-                label=clabel or "CAPPI (dBZ)",
-                ticks=cbar_ticks,
-                ticklabels=cbar_ticklabels,
-            ),
+        style = resolve_field_style(
+            self.Radar, 0, "dBZ", radar_data, cmap=cmap, value_range=min_max,
+            bins=cmap_bins, continuous=continuously, colorbar_visible=cbar,
+            colorbar_orientation=orientation, colorbar_label=clabel or "CAPPI (dBZ)",
+            colorbar_ticks=cbar_ticks, colorbar_ticklabels=cbar_ticklabels,
+            **color_options(kwargs),
         )
         return plot_cartesian(
             ax,
@@ -375,9 +453,12 @@ class Graph(object):
         show_barbs=True,
         barb_color="0.2",
         annotate_samples=True,
+        *,
+        cbar=True,
         **kwargs
     ):
         _require_mpl_axes(ax)
+        options = color_options(kwargs)
         if profile is None:
             profile = self.Radar.retrieve_vwp(sweeps=sweeps, field_name=field_name, range_mode=range_mode, **kwargs)
         height_km = np.asarray(profile["height"].values, dtype=np.float64) / 1000.0
@@ -393,7 +474,19 @@ class Graph(object):
         if title is None:
             title = "Vertical Wind Profile"
         ax.set_title(title)
-        if sample_count is not None:
+        if "fit_rmse" in profile:
+            # Appendix A.1 maps the VWP to the fit error, not wind speed.
+            error = np.asarray(profile["fit_rmse"].values, dtype=float)
+            valid = np.isfinite(speed) & np.isfinite(height_km) & np.isfinite(error)
+            style = resolve_field_style(None, 0, "VWP", error, colorbar_visible=cbar,
+                                        colorbar_label="Fit RMSE (m/s)", **options)
+            points = ax.scatter(
+                speed[valid], height_km[valid], c=error[valid], s=45, cmap=style.cmap,
+                norm=style.norm, edgecolors="#45515d", linewidths=0.6, zorder=3,
+            )
+            add_colorbar(ax, points, style)
+            ax.pycwr_last_mappable = points
+        elif sample_count is not None:
             finite_speed = np.isfinite(speed) & np.isfinite(height_km) & np.isfinite(sample_count)
             if np.any(finite_speed):
                 ax.scatter(
@@ -450,8 +543,17 @@ class Graph(object):
         **kwargs
     ):
         _require_mpl_axes(ax)
+        options = color_options(kwargs)
         if retrieval is None:
+            if sweep is None:
+                sweep = 0
             retrieval = self.Radar.retrieve_vvp(sweep, field_name=field_name, range_mode=range_mode, **kwargs)
+        elif background_field is not None:
+            if self.Radar is None:
+                raise ValueError(
+                    "background_field requires radar data. Use plot_vvp(radar, retrieval=result, background_field=...)."
+                )
+            sweep = _vvp_background_sweep(retrieval, sweep, len(self.Radar.fields))
         x_km = np.asarray(retrieval["x"].values, dtype=np.float64) / 1000.0
         y_km = np.asarray(retrieval["y"].values, dtype=np.float64) / 1000.0
         u = np.asarray(retrieval["u"].values, dtype=np.float64)
@@ -472,31 +574,10 @@ class Graph(object):
                 cmap=background_cmap,
                 min_max=background_min_max,
                 cmap_bins=background_cmap_bins,
-                cbar=False,
+                cbar=cbar, source_gates=True, range_mode=range_mode, **options,
             )
-            x_bg = np.asarray(background_data["x"].values, dtype=np.float64) / 1000.0
-            y_bg = np.asarray(background_data["y"].values, dtype=np.float64) / 1000.0
-            value_bg = np.asarray(background_data.values, dtype=np.float64)
-            max_range_km = kwargs.get("max_range_km")
-            valid_bg = np.isfinite(x_bg) & np.isfinite(y_bg) & np.isfinite(value_bg)
-            if max_range_km is not None:
-                valid_bg &= (np.hypot(x_bg, y_bg) <= float(max_range_km))
-            vmin = None if style.value_range is None else style.value_range[0]
-            vmax = None if style.value_range is None else style.value_range[1]
-            artist = ax.scatter(
-                x_bg[valid_bg],
-                y_bg[valid_bg],
-                c=value_bg[valid_bg],
-                s=8,
-                cmap=_resolve_matplotlib_cmap(style.cmap),
-                vmin=vmin,
-                vmax=vmax,
-                linewidths=0.0,
-                alpha=background_alpha,
-            )
-            if cbar:
-                label = default_colorbar_label(background_key)
-                ax.figure.colorbar(artist, ax=ax, label=label)
+            artist = _vvp_background(ax, background_data, style, kwargs.get("max_range_km"), background_alpha)
+            add_colorbar(ax, artist, style)
         elif background == "speed":
             finite_speed = np.isfinite(speed) & np.isfinite(x_km) & np.isfinite(y_km)
             artist = ax.scatter(
@@ -534,6 +615,15 @@ class Graph(object):
         if extent_km is not None:
             ax.set_xlim(extent_km[0], extent_km[1])
             ax.set_ylim(extent_km[2], extent_km[3])
+        else:
+            # A scan along a cardinal axis may span only round-off on the
+            # other axis. Equal aspect would give Quiver a singular transform.
+            xlim, ylim = ax.get_xlim(), ax.get_ylim()
+            dx, dy = np.ptp(xlim), np.ptp(ylim)
+            if dx < 1e-9 * dy:
+                ax.set_xlim(np.mean(xlim) + np.array([-0.5, 0.5]) * dy)
+            elif dy < 1e-9 * dx:
+                ax.set_ylim(np.mean(ylim) + np.array([-0.5, 0.5]) * dx)
         ax._pycwr_last_mappable = artist
         return quiver
 
@@ -569,6 +659,13 @@ class GraphMap(object):
         self.Radar = NRadar
         self.transform = transform
 
+    def _map_options(self, options):
+        if options is None:
+            return MapOptions(data_crs=self.transform)
+        if options.data_crs is None:
+            return replace(options, data_crs=self.transform)
+        return options
+
     def plot_ppi_map(
         self,
         ax,
@@ -587,9 +684,12 @@ class GraphMap(object):
         title=None,
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         field, field_key = resolve_field_data(self.Radar, sweep_num, field_name, range_mode=range_mode)
         style = resolve_field_style(
             self.Radar,
@@ -605,6 +705,7 @@ class GraphMap(object):
             colorbar_ticks=cbar_ticks,
             colorbar_ticklabels=cbar_ticklabels,
             colorbar_label=clabel,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         mesh = plot_map(
             ax,
@@ -614,10 +715,10 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
-        ax.set_title(title or default_sweep_title(self.Radar, sweep_num), fontsize=14)
+        ax.set_title(default_sweep_title(self.Radar, sweep_num) if title is None else title, fontsize=14)
         return ax
 
     def plot_cappi_map(
@@ -626,9 +727,9 @@ class GraphMap(object):
         level_height,
         range_mode=None,
         extend=None,
-        cmap=CINRAD_COLORMAP[CINRAD_field_mapping["dBZ"]],
-        min_max=CINRAD_field_normvar[CINRAD_field_mapping["dBZ"]],
-        cmap_bins=CINRAD_field_bins[CINRAD_field_mapping["dBZ"]],
+        cmap=None,
+        min_max=None,
+        cmap_bins=None,
         cbar=True,
         orientation="vertical",
         cbar_ticks=None,
@@ -637,9 +738,12 @@ class GraphMap(object):
         title=None,
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         if extend is None:
             reference_field = self.Radar.get_sweep_field(0, "dBZ", range_mode=range_mode)
             extend = (
@@ -654,18 +758,12 @@ class GraphMap(object):
         product_name = "CAPPI_geo_%d" % level_height if range_mode == "aligned" else "CAPPI_geo_%d_native" % level_height
         radar_data = self.Radar.product[product_name].values
         lon, lat = np.meshgrid(x_lon, y_lat, indexing="ij")
-        style = PlotStyle(
-            cmap=cmap,
-            value_range=min_max,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=cbar,
-                orientation=orientation,
-                label=clabel or "CAPPI (dBZ)",
-                ticks=cbar_ticks,
-                ticklabels=cbar_ticklabels,
-            ),
+        style = resolve_field_style(
+            self.Radar, 0, "dBZ", radar_data, cmap=cmap, value_range=min_max,
+            bins=cmap_bins, continuous=continuously, colorbar_visible=cbar,
+            colorbar_orientation=orientation, colorbar_label=clabel or "CAPPI (dBZ)",
+            colorbar_ticks=cbar_ticks, colorbar_ticklabels=cbar_ticklabels,
+            **color_options(kwargs),
         )
         plot_map(
             ax,
@@ -675,10 +773,10 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
-        ax.set_title(title or "CAPPI %dm" % level_height, fontsize=14)
+        ax.set_title("CAPPI %dm" % level_height if title is None else title, fontsize=14)
         return ax
 
     def plot_crf_map(
@@ -686,9 +784,9 @@ class GraphMap(object):
         ax,
         range_mode=None,
         extend=None,
-        cmap=CINRAD_COLORMAP[CINRAD_field_mapping["dBZ"]],
-        min_max=CINRAD_field_normvar[CINRAD_field_mapping["dBZ"]],
-        cmap_bins=CINRAD_field_bins[CINRAD_field_mapping["dBZ"]],
+        cmap=None,
+        min_max=None,
+        cmap_bins=None,
         cbar=True,
         orientation="vertical",
         cbar_ticks=None,
@@ -697,9 +795,12 @@ class GraphMap(object):
         title="Composite Reflectivity",
         continuously=False,
         map_options=None,
+        *,
+        extent=None,
         **kwargs
     ):
         _require_cartopy_axes(ax)
+        extend = _map_extent(extend, extent)
         if extend is None:
             reference_field = self.Radar.get_sweep_field(0, "dBZ", range_mode=range_mode)
             extend = (
@@ -714,18 +815,12 @@ class GraphMap(object):
         product_name = "CR_geo" if range_mode == "aligned" else "CR_geo_native"
         radar_data = self.Radar.product[product_name].values
         lon, lat = np.meshgrid(x_lon, y_lat, indexing="ij")
-        style = PlotStyle(
-            cmap=cmap,
-            value_range=min_max,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=cbar,
-                orientation=orientation,
-                label=clabel or "CR (dBZ)",
-                ticks=cbar_ticks,
-                ticklabels=cbar_ticklabels,
-            ),
+        style = resolve_field_style(
+            self.Radar, 0, "dBZ", radar_data, cmap=cmap, value_range=min_max,
+            bins=cmap_bins, continuous=continuously, colorbar_visible=cbar,
+            colorbar_orientation=orientation, colorbar_label=clabel or "CR (dBZ)",
+            colorbar_ticks=cbar_ticks, colorbar_ticklabels=cbar_ticklabels,
+            **color_options(kwargs),
         )
         plot_map(
             ax,
@@ -735,7 +830,7 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             extent=extend,
-            map_options=map_options or MapOptions(data_crs=self.transform),
+            map_options=self._map_options(map_options),
             **kwargs
         )
         ax.set_title(title, fontsize=14)
@@ -760,6 +855,9 @@ class GraphMap(object):
         height_km=(0, 18),
         labels=None,
         continuously=False,
+        *,
+        interpolation="linear",
+        sample_spacing=None,
         **kwargs
     ):
         _require_mpl_axes(ax)
@@ -778,6 +876,7 @@ class GraphMap(object):
             colorbar_ticks=cbar_ticks,
             colorbar_ticklabels=cbar_ticklabels,
             colorbar_label=clabel,
+            **color_options(kwargs),
         )
         radar_lon = float(as_numpy(self.Radar.scan_info.longitude))
         radar_lat = float(as_numpy(self.Radar.scan_info.latitude))
@@ -787,6 +886,7 @@ class GraphMap(object):
             end_lonlat,
             field_name=field_key,
             range_mode=range_mode,
+            **_section_options(interpolation, sample_spacing),
         )
         if labels is None:
             labels = ("(Longitude, Latitude) (degrees)", "Height (km)")
@@ -798,7 +898,7 @@ class GraphMap(object):
             style,
             fig=ax.figure,
             height_km=height_km,
-            title=title or default_sweep_title(self.Radar, 0),
+            title=default_section_title(self.Radar, section) if title is None else title,
             labels=labels,
             **kwargs
         )
@@ -834,8 +934,8 @@ def plot_xy(
     x,
     y,
     data,
-    cmap="CN_ref",
-    bounds=np.arange(-5, 76, 5),
+    cmap=None,
+    bounds=None,
     cbar=True,
     orientation="vertical",
     cbar_ticks=None,
@@ -847,17 +947,24 @@ def plot_xy(
     **kwargs
 ):
     _require_mpl_axes(ax)
-    style = PlotStyle(
-        cmap=cmap,
-        levels=bounds,
-        colorbar=ColorbarOptions(
-            visible=cbar,
-            orientation=orientation,
-            label=clabel,
-            ticks=cbar_ticks,
-            ticklabels=cbar_ticklabels,
-        ),
-    )
+    options = color_options(kwargs)
+    field = array_field_name(data, kwargs)
+    if cmap is None and bounds is None:
+        style = resolve_field_style(
+            None, 0, field, data, colorbar_visible=cbar, colorbar_orientation=orientation,
+            colorbar_label=clabel, colorbar_ticks=cbar_ticks,
+            colorbar_ticklabels=cbar_ticklabels, **options,
+        )
+    else:
+        style = PlotStyle(
+            cmap="CN_ref" if cmap is None else cmap,
+            levels=np.arange(-5, 76, 5) if bounds is None else bounds,
+            colorbar=ColorbarOptions(
+                visible=cbar, orientation=orientation, label=clabel,
+                ticks=cbar_ticks, ticklabels=cbar_ticklabels,
+            ),
+        )
+        custom_gate_colors(style, None, 0, field, data, None, False, options)
     return plot_cartesian(
         ax,
         x,
@@ -898,8 +1005,8 @@ def plot_az_ranges(
     azimuth,
     elevation,
     data,
-    cmap="CN_ref",
-    bounds=np.arange(-5, 76, 5),
+    cmap=None,
+    bounds=None,
     cbar=True,
     orientation="vertical",
     cbar_ticks=None,

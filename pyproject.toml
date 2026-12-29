@@ -1,14 +1,13 @@
 [build-system]
 requires = [
     "Cython>=3",
-    "setuptools>=64,<77",
-    "wheel<0.45",
+    "setuptools>=70.1",
     "numpy",
 ]
 build-backend = "setuptools.build_meta"
 
 [tool.cibuildwheel]
-build = "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
+build = "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*-musllinux_* *-win32 *-manylinux_i686 cp39-win_arm64 cp310-win_arm64"
 test-extras = ["full"]
 test-requires = ["PyYAML"]
@@ -27,6 +26,13 @@ archs = ["native"]
 
 [tool.cibuildwheel.windows]
 archs = ["native"]
+
+# CPython 3.15 lacks binary arm_pyart and h5py (xradar) dependencies.
+# Keep full test discovery and exercise both integrations on native Ubuntu CI.
+[[tool.cibuildwheel.overrides]]
+select = "cp315-*"
+test-extras = ["netcdf"]
+test-requires = ["PyYAML", "matplotlib", "cartopy", "Flask>=3"]
 
 # Upstream arm_pyart does not supply Linux or Windows ARM64 wheels.
 [[tool.cibuildwheel.overrides]]

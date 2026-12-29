@@ -9,20 +9,13 @@ from pycwr.configure.default_config import CINRAD_field_mapping
 from pycwr.io.NEXRADLevel2File import NEXRAD_MSG1_FIELD_SPECS, NEXRAD_MSG31_FIELD_SPECS
 from pycwr.io.WSR98DFile import WSR98D_WRITE_FIELD_SPECS
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import Z9046, require_archive
+else:
+    from _archive_samples import Z9046, require_archive
+
 
 class RadialExportTests(unittest.TestCase):
-    @staticmethod
-    def _repo_root():
-        return Path(__file__).resolve().parents[2]
-
-    @classmethod
-    def _sample_path(cls):
-        return (
-            cls._repo_root()
-            / "Z9046"
-            / "Z_RADR_I_Z9046_20260317065928_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
     @staticmethod
     def _wsr98d_tolerance(field_name):
         spec = WSR98D_WRITE_FIELD_SPECS[field_name]
@@ -41,9 +34,7 @@ class RadialExportTests(unittest.TestCase):
     def test_wsr98d_roundtrip_with_project_reader(self):
         from pycwr.io import read_WSR98D, read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -76,9 +67,7 @@ class RadialExportTests(unittest.TestCase):
     def test_module_level_write_wsr98d_matches_prd_export(self):
         from pycwr.io import read_WSR98D, read_auto, write_wsr98d
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -101,9 +90,7 @@ class RadialExportTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -138,9 +125,7 @@ class RadialExportTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -171,9 +156,7 @@ class RadialExportTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import read_auto, write_nexrad_level2_msg1, write_nexrad_level2_msg31
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -197,9 +180,7 @@ class RadialExportTests(unittest.TestCase):
     def test_msg1_rejects_unsupported_requested_fields(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:

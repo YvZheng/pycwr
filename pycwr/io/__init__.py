@@ -1,16 +1,22 @@
 from importlib import import_module
+import math
+
 from .util import radar_format
+from .arrays import iter_sweeps, read_array
 
 _READER_MODULES = {"CCFile", "SCFile", "WSR98DFile", "SABFile", "PAFile", "NEXRADLevel2File"}
 
 __all__ = [
     "read_auto",
+    "read_array",
+    "iter_sweeps",
     "read_CC",
     "read_SC",
     "read_WSR98D",
     "read_SAB",
     "read_PA",
     "write_wsr98d",
+    "write_sab",
     "write_nexrad_level2_msg31",
     "write_nexrad_level2_msg1",
     *sorted(_READER_MODULES),
@@ -30,36 +36,46 @@ def read_auto(filename, station_lon=None, station_lat=None, station_alt=None, ef
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
-    radar_type = radar_format(filename)
-    if radar_type == "WSR98D":
-        WSR98DFile = __getattr__("WSR98DFile")
-        return WSR98DFile.WSR98D2NRadar(
-            WSR98DFile.WSR98DBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
-    elif radar_type == "NEXRAD_LEVEL2":
-        raise TypeError("unsupported radar type: NEXRAD Level II archive import is not implemented.")
-    elif radar_type == "SAB":
-        SABFile = __getattr__("SABFile")
-        return SABFile.SAB2NRadar(
-            SABFile.SABBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
-    elif radar_type == "CC":
-        CCFile = __getattr__("CCFile")
-        return CCFile.CC2NRadar(
-            CCFile.CCBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
-    elif radar_type == "SC":
-        SCFile = __getattr__("SCFile")
-        return SCFile.SC2NRadar(
-            SCFile.SCBaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
-    elif radar_type == "PA":
-        PAFile = __getattr__("PAFile")
-        return PAFile.PA2NRadar(
-            PAFile.PABaseData(filename, station_lon, station_lat, station_alt)
-        ).ToPRD(effective_earth_radius=effective_earth_radius)
-    else:
-        raise TypeError("unsupported radar type!")
+    return _read_volume(filename, (station_lon, station_lat, station_alt), effective_earth_radius)
+
+
+def _validate_station(lon, lat, alt):
+    if lon is not None and not -180 <= lon <= 180:
+        raise ValueError("station_lon must be between -180 and 180 degrees.")
+    if lat is not None and not -90 <= lat <= 90:
+        raise ValueError("station_lat must be between -90 and 90 degrees.")
+    if alt is not None and not math.isfinite(alt):
+        raise ValueError("station_alt must be finite, in metres.")
+
+
+def _read_volume(filename, station, radius, family=None):
+    from ._bzip2 import load_volume
+    from .util import _validate_max_read_bytes
+
+    _validate_station(*station)
+    source = load_volume(filename, _validate_max_read_bytes(), autodetect=family is None)
+    try:
+        path = source if source is not None else filename
+        family = family or radar_format(path)
+        if family == "SAB":
+            module = __getattr__("SABFile")
+            bridge = module.SAB2NRadar
+        elif family == "WSR98D":
+            module = __getattr__("WSR98DFile")
+            bridge = module.WSR98D2NRadar
+        elif family == "NEXRAD_LEVEL2":
+            raise TypeError("unsupported radar type: NEXRAD Level II archive import is not implemented.")
+        else:
+            reader = {"CC": read_CC, "SC": read_SC, "PA": read_PA}.get(family)
+            if reader is None:
+                raise TypeError("unsupported radar type!")
+            return reader(path, *station, effective_earth_radius=radius)
+        inputs = bridge(module._Volume(path, *station))._prd_kwargs(radius)
+    finally:
+        if source is not None:
+            source.close()
+    return module.PRD(**inputs)
+
 
 def read_SAB(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None):
     """
@@ -68,10 +84,8 @@ def read_SAB(filename, station_lon=None, station_lat=None, station_alt=None, eff
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
-    SABFile = __getattr__("SABFile")
-    return SABFile.SAB2NRadar(
-        SABFile.SABBaseData(filename, station_lon, station_lat, station_alt)
-    ).ToPRD(effective_earth_radius=effective_earth_radius)
+    return _read_volume(filename, (station_lon, station_lat, station_alt), effective_earth_radius, "SAB")
+
 
 def read_CC(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None):
     """
@@ -80,6 +94,7 @@ def read_CC(filename, station_lon=None, station_lat=None, station_alt=None, effe
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
+    _validate_station(station_lon, station_lat, station_alt)
     CCFile = __getattr__("CCFile")
     return CCFile.CC2NRadar(
         CCFile.CCBaseData(filename, station_lon, station_lat, station_alt)
@@ -92,6 +107,7 @@ def read_SC(filename, station_lon=None, station_lat=None, station_alt=None, effe
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
+    _validate_station(station_lon, station_lat, station_alt)
     SCFile = __getattr__("SCFile")
     return SCFile.SC2NRadar(
         SCFile.SCBaseData(filename, station_lon, station_lat, station_alt)
@@ -104,10 +120,8 @@ def read_WSR98D(filename, station_lon=None, station_lat=None, station_alt=None, 
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
-    WSR98DFile = __getattr__("WSR98DFile")
-    return WSR98DFile.WSR98D2NRadar(
-        WSR98DFile.WSR98DBaseData(filename, station_lon, station_lat, station_alt)
-    ).ToPRD(effective_earth_radius=effective_earth_radius)
+    return _read_volume(filename, (station_lon, station_lat, station_alt), effective_earth_radius, "WSR98D")
+
 
 def read_PA(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None):
     """
@@ -116,10 +130,18 @@ def read_PA(filename, station_lon=None, station_lat=None, station_alt=None, effe
     :param station_lat:  radar station latitude //units:degree north
     :param station_alt:  radar station altitude //units: meters
     """
+    _validate_station(station_lon, station_lat, station_alt)
     PAFile = __getattr__("PAFile")
     return PAFile.PA2NRadar(
         PAFile.PABaseData(filename, station_lon, station_lat, station_alt)
     ).ToPRD(effective_earth_radius=effective_earth_radius)
+
+
+def write_sab(prd, filename, **kwargs):
+    """Write an SA/SB (2432-byte) or CB (4132-byte) base-data volume."""
+    from .SABWrite import write_sab as write
+
+    return write(prd, filename, **kwargs)
 
 
 def write_wsr98d(prd, filename, **kwargs):

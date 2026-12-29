@@ -4,10 +4,21 @@ import bz2
 import gzip
 import zipfile
 import datetime
+import ntpath
 import os
+from contextlib import closing, contextmanager
 from functools import lru_cache
+from io import BufferedReader, BytesIO, FileIO
 import numpy as np
-from ..configure.location_config import radar_info
+
+
+def __getattr__(name):
+    # Keep the historical util.radar_info attribute without loading pandas
+    # for raw arrays or header-only access.
+    if name == "radar_info":
+        from ..configure.location_config import radar_info
+        return radar_info
+    raise AttributeError(name)
 
 
 DEFAULT_MAX_READ_BYTES = int(os.environ.get("PYCWR_MAX_READ_BYTES", str(256 * 1024 * 1024)))
@@ -23,15 +34,32 @@ def _byte_moment_table(offset, scale, first_valid):
     return values
 
 
-def _matched_rays(raw, source_sweep, target_sweep):
-    """Match split sweeps by circular distance, including rays across north."""
+def _nearest_rays(raw, source_sweep, target_sweep):
+    """Local source indices matched by circular distance, including across north."""
     start, end = raw.sweep_start_ray_index, raw.sweep_end_ray_index
     azimuth = raw.get_azimuth()
     source = azimuth[start[source_sweep]:end[source_sweep] + 1] % 360
     target = azimuth[start[target_sweep]:end[target_sweep] + 1] % 360
-    delta = np.abs(source[:, None] - target[None, :])
-    np.minimum(delta, 360 - delta, out=delta)
-    return zip(start[source_sweep] + delta.argmin(axis=0), range(start[target_sweep], end[target_sweep] + 1))
+    if not np.all(np.isfinite(source)) or not np.all(np.isfinite(target)):
+        raise ValueError("Cannot match split sweeps with non-finite azimuths.")
+    # Bracket each target on the circle without a source-by-target matrix.
+    # Ties, including duplicate azimuths, keep the first ray in file order.
+    angles, indices = np.unique(source, return_index=True)
+    pos = np.searchsorted(angles, target)
+    left, right = indices[pos - 1], indices[pos % len(indices)]
+
+    def distance(index):
+        delta = np.abs(source[index] - target)
+        return np.minimum(delta, 360 - delta)
+
+    dl, dr = distance(left), distance(right)
+    return np.where((dl < dr) | ((dl == dr) & (left < right)), left, right)
+
+
+def _matched_rays(raw, source_sweep, target_sweep):
+    start, end = raw.sweep_start_ray_index, raw.sweep_end_ray_index
+    source = start[source_sweep] + _nearest_rays(raw, source_sweep, target_sweep)
+    return zip(source, range(start[target_sweep], end[target_sweep] + 1))
 
 
 def _validate_max_read_bytes(max_bytes=None):
@@ -75,12 +103,24 @@ def _unpack_structure(string, structure):
     return _unpack_from_buf(string, 0, structure)[0]
 
 
-class _ArchiveMemberFile:
-    """Wrap an archive member stream and keep the parent archive open."""
+class _DecodedVolume(BytesIO):
+    """Share a completed decode with the format probe and reader, without copying."""
 
-    def __init__(self, archive, stream):
-        self._archive = archive
+    def remaining(self, limit, context):
+        pos = self.tell()
+        data = self.getvalue()
+        if len(data) - pos > limit:
+            raise ValueError(f"{context} exceeds the maximum allowed decoded size of {limit} bytes.")
+        self.seek(0, os.SEEK_END)
+        return memoryview(data)[pos:] if pos else data
+
+
+class _ManagedStream:
+    """Close a decoder, then release its archive or restore the caller's cursor."""
+
+    def __init__(self, stream, cleanup):
         self._stream = stream
+        self._cleanup = cleanup
 
     def read(self, *args, **kwargs):
         return self._stream.read(*args, **kwargs)
@@ -92,10 +132,12 @@ class _ArchiveMemberFile:
         return self._stream.tell()
 
     def close(self):
-        try:
-            self._stream.close()
-        finally:
-            self._archive.close()
+        cleanup, self._cleanup = self._cleanup, None
+        if cleanup is not None:
+            try:
+                self._stream.close()
+            finally:
+                cleanup()
 
     @property
     def closed(self):
@@ -121,46 +163,82 @@ def _open_single_member_zip(filename):
         members = [member for member in archive.infolist() if not member.is_dir()]
         if len(members) != 1:
             raise ValueError("Zip radar archive must contain exactly one file member.")
-        return _ArchiveMemberFile(archive, archive.open(members[0], "r"))
+        return _ManagedStream(archive.open(members[0], "r"), archive.close)
     except Exception:
         archive.close()
         raise
 
-def _prepare_for_read(filename):
-    """
-    Return a file like object read for reading.
-    Open a file for reading in binary mode with transparent decompression of
-    Gzip, BZip2, and single-file Zip archives.  The resulting file-like
-    object should be closed.
-    Parameters
-    ----------
-    filename : str or file-like object
-        Filename or file-like object which will be opened.  File-like objects
-        will not be examined for compressed data.
-    Returns
-    -------
-    file_like : file-like object
-        File like object from which data can be read.
-    """
-    # if a file-like object was provided, return
-    if hasattr(filename, 'read'):  # file-like object
-        return filename
-    # look for compressed data by examining the first few bytes
-    fh = open(filename, 'rb')
-    magic = fh.read(4)
-    fh.close()
+
+_DECODED_STREAMS = (_DecodedVolume, _ManagedStream, gzip.GzipFile, bz2.BZ2File, zipfile.ZipExtFile)
+
+
+def _open_compressed(source, magic, *, indexed=False):
     if magic.startswith(b'\x1f\x8b'):
-        f = gzip.GzipFile(filename, 'rb')
-    elif magic.startswith(b'BZh'):
-        f = bz2.BZ2File(filename, 'rb')
-    elif magic.startswith(b'PK'):
+        if hasattr(source, "read"):
+            return gzip.GzipFile(fileobj=source, mode="rb")
+        return gzip.GzipFile(source, "rb")
+    if magic.startswith(b'BZh'):
+        if indexed:
+            from ._bzip2 import open_prefix
+            return open_prefix(source)
+        return bz2.BZ2File(source, "rb")
+    if magic.startswith(b'PK'):
         try:
-            f = _open_single_member_zip(filename)
-        except zipfile.BadZipFile:
-            f = open(filename, 'rb')
+            return _open_single_member_zip(source)
+        except zipfile.BadZipFile as exc:
+            if magic in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+                raise ValueError("Invalid or truncated ZIP radar archive.") from exc
+            # A legacy record may also start with the two letters PK.
+    return None
+
+
+def _prepare_for_read(filename, *, indexed=False):
+    """Open a binary path or borrowed seekable stream with transparent decompression."""
+    if not hasattr(filename, "read"):
+        with open(filename, "rb") as fh:
+            magic = fh.read(4)
+        return _open_compressed(filename, magic, indexed=indexed) or open(filename, "rb")
+
+    if (isinstance(filename, _DECODED_STREAMS) or not hasattr(filename, "seek")
+            or not getattr(filename, "seekable", lambda: True)()):
+        return filename
+    position = filename.tell()
+    decoder = managed = None
+    try:
+        filename.seek(0)
+        magic = filename.read(4)
+        filename.seek(0)
+        # Filename-based indexed readers cannot open arbitrary streams.
+        decoder = _open_compressed(filename, magic)
+        if decoder is None:
+            return filename
+        managed = _ManagedStream(decoder, lambda: filename.seek(position))
+        return managed
+    finally:
+        if managed is None:
+            try:
+                if decoder is not None:
+                    decoder.close()
+            finally:
+                filename.seek(position)
+
+
+@contextmanager
+def _reader_stream(source, stream):
+    """Close files opened here and restore a caller's seekable stream."""
+    if stream is not source:
+        with closing(stream):
+            yield
+    elif not hasattr(stream, "seek") or not getattr(stream, "seekable", lambda: True)():
+        # A forward-only stream can still be read by a sequential decoder.
+        yield
     else:
-        f = open(filename, 'rb')
-    return f
+        position = stream.tell()
+        try:
+            stream.seek(0)
+            yield
+        finally:
+            stream.seek(position)
 
 
 def _read_exact(file_obj, size, context):
@@ -173,12 +251,26 @@ def _read_exact(file_obj, size, context):
     return data
 
 
-def _read_all(file_obj, context, max_bytes=None):
+def _read_all(file_obj, context, max_bytes=None, *, prefix=b""):
     max_bytes = _validate_max_read_bytes(max_bytes)
-    chunks = []
-    total = 0
+    if not prefix and isinstance(file_obj, _DecodedVolume):
+        return file_obj.remaining(max_bytes, context)
+    chunks = [prefix] if prefix else []
+    total = len(prefix)
+    if total > max_bytes:
+        raise ValueError(f"{context} exceeds the maximum allowed decoded size of {max_bytes} bytes.")
+    if not prefix and isinstance(file_obj, BufferedReader) and isinstance(file_obj.raw, FileIO):
+        # Regular files have a known size. Avoid materializing a second copy
+        # from a list of chunks. Keep handling short reads and growing files.
+        remaining = os.fstat(file_obj.fileno()).st_size - file_obj.tell()
+        if remaining > max_bytes:
+            raise ValueError(f"{context} exceeds the maximum allowed decoded size of {max_bytes} bytes.")
+        if remaining > 0:
+            first = file_obj.read(remaining)
+            chunks.append(first)
+            total = len(first)
     while True:
-        chunk = file_obj.read(DEFAULT_CHUNK_SIZE)
+        chunk = file_obj.read(min(DEFAULT_CHUNK_SIZE, max_bytes - total + 1))
         if not chunk:
             break
         total += len(chunk)
@@ -207,6 +299,26 @@ def _validate_offset_length(buffer_size, offset, length, context):
     if offset > buffer_size or length > (buffer_size - offset):
         raise ValueError("%s points outside the available buffer." % context)
     return offset, length
+
+
+def _sab_times(days, milliseconds):
+    """Batch SAB timestamps, retaining the public array of Python datetime objects."""
+    times = (np.datetime64("1969-12-31") + days.astype("timedelta64[D]")
+             + milliseconds.astype("timedelta64[ms]"))
+    return times.astype(object)
+
+
+def _wsr_times(seconds, microseconds):
+    """Batch WSR-98D timestamps at the on-disk microsecond precision."""
+    times = (np.datetime64("1970-01-01") + seconds.astype("timedelta64[s]")
+             + microseconds.astype("timedelta64[us]"))
+    return times.astype(object)
+
+
+def _signed_elevation(angles):
+    """Interpret wrapped negative elevations without changing raw headers or azimuths."""
+    return np.where(angles > 180, angles - 360, angles)
+
 
 def julian2date(JulianDate, Msec):
     """
@@ -237,16 +349,40 @@ def _source_basename(filename):
     source = getattr(filename, "name", "") if hasattr(filename, "read") else filename
     if not isinstance(source, (str, bytes, os.PathLike)):
         return ""
-    return os.path.basename(os.fsdecode(source))
+    # A stream can carry a Windows path on POSIX. Never use a parent as a site.
+    return ntpath.basename(os.fsdecode(source))
+
+
+def _station_code(filename, *, allow_numeric=False):
+    """Return a unique station token from the basename, including its Z prefix."""
+    name = _source_basename(filename).upper()
+    # Inspect the whole token: an invalid explicit code must not cause a
+    # fallback to an unrelated four-digit number elsewhere in the filename.
+    codes = set(re.findall(r"(?<![A-Z0-9])Z[A-Z]*[0-9][A-Z0-9]*", name))
+    if not codes and allow_numeric:
+        codes = {"Z" + n for n in re.findall(r"(?<![A-Z0-9])[0-9]{4}(?![A-Z0-9])", name)}
+    if len(codes) != 1:
+        return None
+    code = codes.pop()
+    return code if re.fullmatch(r"Z[A-Z]?[0-9]{3,4}", code) else None
 
 
 def _station_id(filename):
-    """Prefer an explicit site code to date prefixes in archive filenames."""
-    name = _source_basename(filename)
-    match = re.search(r"Z([0-9]{4})(?![0-9])", name, re.IGNORECASE)
-    if match is None:
-        match = re.search(r"(?<![0-9])([0-9]{4})(?![0-9])", name)
-    return int(match[1]) if match else None
+    """Only four-digit station identifiers can address the numeric site table."""
+    code = _station_code(filename, allow_numeric=True)
+    return int(code[1:]) if code and len(code) == 5 and code[1:].isdigit() else None
+
+
+class UnknownStationError(ValueError):
+    """The filename cannot be matched to the station table."""
+
+
+def _require_site_coordinates(prd):
+    """Require finite site metadata for geographic products and exports."""
+    for name in ("latitude", "longitude", "altitude"):
+        if not np.isfinite(float(prd.scan_info[name].values)):
+            raise ValueError(f"Missing radar {name}. Read the file with station_lon, "
+                             "station_lat and station_alt for georeferenced data.")
 
 
 def get_radar_info(filename):
@@ -255,19 +391,24 @@ def get_radar_info(filename):
     :param filename:
     :return:(lat(deg), lon(deg), elev(m), frequency(GHZ))
     """
+    from ..configure.location_config import radar_info
+
     station_id = _station_id(filename)
     if station_id not in radar_info.index:
-        station_id = 9250
+        source = _source_basename(filename) or "<unnamed stream>"
+        reason = "no station ID" if station_id is None else f"unknown station Z{station_id:04d}"
+        raise UnknownStationError(f"Cannot locate radar for {source!r} ({reason}).")
     return radar_info.loc[station_id, "Latitude"], radar_info.loc[station_id, "Longitude"],\
            radar_info.loc[station_id, "Elevation"], radar_info.loc[station_id, "Frequency"]
 
 def get_radar_sitename(filename):
+    from ..configure.location_config import radar_info
+
     station_id = _station_id(filename)
-    if station_id is None:
-        return "Unknown"
     if station_id not in radar_info.index:
-        station_id = 9250
-    return radar_info.loc[station_id, "Name"]
+        return "Unknown"
+    name = radar_info.loc[station_id, "Name"]
+    return name if isinstance(name, str) and name.strip() else f"Z{station_id:04d}"
 
 def _get_radar_type(filename):
     """
@@ -275,6 +416,8 @@ def _get_radar_type(filename):
     :param filename:
     :return:
     """
+    from ..configure.location_config import radar_info
+
     station_id = _station_id(filename)
     if station_id is None:
         return None
@@ -288,14 +431,39 @@ def _get_radar_type(filename):
     else:
         return None
 
+def _radar_size(stream):
+    """Bound the decompression needed to identify fixed-length radar records."""
+    if not isinstance(stream, _DECODED_STREAMS) or isinstance(stream, _DecodedVolume):
+        stream.seek(0, os.SEEK_END)
+        return stream.tell()
+    limit = _validate_max_read_bytes()
+    size = stream.tell()
+    while size <= limit:
+        block = stream.read(min(DEFAULT_CHUNK_SIZE, limit - size + 1))
+        if not block:
+            return size
+        size += len(block)
+    raise ValueError(f"Radar file exceeds the maximum allowed decoded size of {limit} bytes.")
+
+
+def _compact_range(values):
+    """Keep a float32 range axis only when every gate centre is represented exactly."""
+    compact = values.astype(np.float32, copy=False)
+    return compact if np.array_equal(values, compact) else values
+
+
+def _is_cc_model(field):
+    """Recognize the 20-byte CC model field at offset 116."""
+    model = field.partition(b"\0")[0].rstrip()
+    return model.startswith(b"CINRAD/CC") or model == b"CINRAD-CC-D"
+
+
 def radar_format(filename):
     borrowed = hasattr(filename, 'read')
     fh = _prepare_for_read(filename)
-    position = fh.tell() if borrowed else None
-    try:
-        fh.seek(0)
+    with _reader_stream(filename, fh):
         flag = fh.read(28)
-        if flag[:4] == b'AR2V':
+        if flag.startswith((b'AR2V', b'ARCHIVE2')):
             return "NEXRAD_LEVEL2"
         # PA files share the RSTM prefix with WSR98D, but carry a distinct
         # generic type marker at bytes 8:12.
@@ -304,31 +472,24 @@ def radar_format(filename):
         if flag[:4] == b'RSTM':
             return "WSR98D"
         if flag[14:16] == b'\x01\x00':
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
+            size = _radar_size(fh)
             if size >= 2432 and ((size % 2432 == 0) or (size % 4132 == 0) or (size % 3132 == 0)):
                 return "SAB"
             fh.seek(28, 0)
 
         fh.seek(100, 0)
-        sc_flag = fh.read(9)
-        fh.seek(116, 0)
-        cc_flag = fh.read(9)
-
-        if cc_flag == b"CINRAD/CC" or sc_flag in (b"CINRAD/SC", b"CINRAD/CD"):
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            if (size - 1024) % 3000 == 0 and cc_flag == b"CINRAD/CC":
+        header = fh.read(36)
+        is_sc = header[:9] in (b"CINRAD/SC", b"CINRAD/CD")
+        is_cc = _is_cc_model(header[16:])
+        if is_cc or is_sc:
+            size = _radar_size(fh)
+            if is_cc and (size - 1024) % 3000 == 0:
                 return "CC"
-            if (size - 1024) % 4000 == 0 and sc_flag in (b"CINRAD/SC", b"CINRAD/CD"):
+            if is_sc and (size - 1024) % 4000 == 0:
                 return "SC"
         source_name = getattr(filename, 'name', '') if borrowed else filename
         return _get_radar_type(source_name) if isinstance(source_name, (str, bytes, os.PathLike)) else None
-    finally:
-        if borrowed:
-            fh.seek(position)
-        else:
-            fh.close()
+
 
 def make_time_unit_str(dtobj):
     """ Return a time unit string from a datetime object. """

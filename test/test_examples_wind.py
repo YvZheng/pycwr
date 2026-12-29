@@ -2,31 +2,19 @@
 
 import json
 import unittest
-from pathlib import Path
 
 import matplotlib
 import numpy as np
+
+if __spec__ and __spec__.parent:
+    from ._archive_samples import Z9046, Z9220, require_archive
+else:
+    from _archive_samples import Z9046, Z9220, require_archive
 
 matplotlib.use("Agg")
 
 
 class WindRetrievalTests(unittest.TestCase):
-    @staticmethod
-    def _repo_root():
-        return Path(__file__).resolve().parents[2]
-
-    @classmethod
-    def _sample_z9046(cls):
-        return (
-            cls._repo_root()
-            / "Z9046"
-            / "Z_RADR_I_Z9046_20260317065928_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
-    @classmethod
-    def _sample_z9220(cls):
-        return cls._repo_root() / "Z_RADR_I_Z9220_20230710160006_O_DOR_SA_CAP_FMT.bin.bz2"
-
     @staticmethod
     def _build_uniform_wind_prd(u=8.0, v=-4.0, include_vc=False):
         from pycwr.core.NRadar import PRD
@@ -386,9 +374,7 @@ class WindRetrievalTests(unittest.TestCase):
     def test_real_sample_wind_retrieval_smoke(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         vad = prd.retrieve_vad(sweeps=0, max_range_km=40.0, gate_step=4)
@@ -407,9 +393,7 @@ class WindRetrievalTests(unittest.TestCase):
     def test_real_sample_wind_volume_smoke_on_z9220(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9220()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9220)
 
         prd = read_auto(str(sample))
         volume = prd.retrieve_wind_volume_xy(

@@ -1,6 +1,8 @@
 """Validate PRD exports with bundled objects and installed CF/Radial readers."""
 import importlib.util
+import io
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -18,6 +20,79 @@ def dualpol_volume():
 
 
 class InteropTests(unittest.TestCase):
+    def test_fractional_gate_spacings_survive_export(self):
+        from pycwr.io import read_PA, read_SC
+        from test_pa_spec import _volume
+        from test_sc_spec import sc_volume
+
+        data = bytearray(sc_volume())
+        for offset in (230, 251):
+            struct.pack_into("<H", data, offset, 2501)  # Decimetres per gate.
+        sc = read_SC(io.BytesIO(data))
+        data = bytearray(_volume(mixed=True))
+        for start in (1056, 1312):
+            struct.pack_into("<2f3i", data, start + 72, 150.2, 75.1, 100000, 100000, 500)
+        with self.assertWarnsRegex(UserWarning, "coincident"):
+            pa = read_PA(io.BytesIO(data))
+        for radar, step, first, count in ((sc, 250.1, 250.1, 998), (pa, float(np.float32(75.1)), 500., 13)):
+            for mode in ("aligned", "native"):
+                with self.subTest(step=step, mode=mode):
+                    expected = first + step * np.arange(7 if mode == "aligned" and radar is pa else count)
+                    ref = radar.get_sweep_field(0, "dBZ", range_mode=mode)
+                    spacing = 2 if mode == "native" and radar is pa else 1
+                    np.testing.assert_allclose(ref.range, expected[::spacing], rtol=0, atol=1e-8)
+                    art = radar.to_pyart_radar(use_external=False, range_mode=mode)
+                    sweep = radar.to_xradar_sweeps(range_mode=mode)["sweep_0"]
+                    for axis in (art.range["data"], sweep.range):
+                        np.testing.assert_allclose(axis, expected, rtol=0, atol=1e-8)
+                    np.testing.assert_equal(sweep.DBZ.values[:, ::spacing], ref.values)
+                    if spacing == 2:
+                        self.assertTrue(np.isnan(sweep.DBZ.values[:, 1::2]).all())
+
+    def test_misaligned_gates_are_not_rounded_into_the_same_bin(self):
+        from pycwr.core.interop import _resolve_range_index
+        exact = [75.1, 150.2, 225.3]
+        np.testing.assert_equal(_resolve_range_index(exact, [75.1, np.nextafter(225.3, np.inf)]), [0, 2])
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            _resolve_range_index(exact, [75.1, 150.201])
+
+    def test_scan_metadata_has_ordered_limits_and_describes_nominal_spacing(self):
+        from pycwr.configure.default_config import DEFAULT_METADATA
+
+        for name, attrs in DEFAULT_METADATA.items():
+            if "valid_min" in attrs and "valid_max" in attrs:
+                self.assertLess(attrs["valid_min"], attrs["valid_max"], name)
+        radar = make_radar()
+        width = radar.scan_info.beam_width
+        self.assertNotEqual(width.attrs.get("standard_name"), "clutter_phase_alignment")
+        np.testing.assert_allclose(width, 360. / radar.scan_info.rays_per_sweep)
+
+    @unittest.skipUnless(importlib.util.find_spec("netCDF4"), "requires netCDF4")
+    def test_sweep_qc_and_scan_info_remain_visible_to_netcdf_readers(self):
+        from netCDF4 import Dataset
+
+        radar = dualpol_volume()
+        sweep = radar.fields[0]
+        sweep.dBZ.values[0, 0] = -31.5
+        sweep.ZDR.values[0, 0] = -3.
+        sweep.KDP.values[0, 0] = 11.3
+        sweep.ZDR.values[2] = 8.1
+        sweep.KDP.values[2] = 6.
+        qc = radar.apply_dualpol_qc(band="X", inplace=False).fields[0]
+        self.assertGreater(float(qc.ZDRc.max()), 8.)
+        self.assertGreater(float(qc.KDPc.max()), 5.)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "radar.nc"
+            for dataset, names in ((radar.scan_info, ("beam_width",)),
+                                   (sweep, ("dBZ", "ZDR", "KDP", "CC")),
+                                   (qc, ("ZDRc", "KDPc"))):
+                dataset.to_netcdf(path, engine="netcdf4")
+                with Dataset(path) as nc:
+                    for name in names:
+                        with self.subTest(name=name):
+                            actual = np.ma.filled(nc[name][:], np.nan)
+                            np.testing.assert_equal(actual, dataset[name].values)
+
     def test_frequency_and_range_units(self):
         radar = make_radar()
         params = radar.to_pyart_radar(use_external=False).instrument_parameters

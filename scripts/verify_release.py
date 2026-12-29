@@ -1,16 +1,17 @@
 """Check all native distribution tags before any release or upload."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 from pathlib import Path
-import sys
 import zipfile
 
 from packaging.utils import parse_sdist_filename, parse_wheel_filename
+from packaging.version import Version
 
 
 def expected_targets():
-    interpreters = ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314")
+    interpreters = ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
     platforms = ("manylinux_x86_64", "manylinux_aarch64", "macosx_x86_64", "macosx_arm64",
                  "win_amd64", "win_arm64")
     return {
@@ -29,11 +30,18 @@ def platform_family(tag):
     raise ValueError(f"Unexpected platform tag {tag}")
 
 
-def verify(directory, release_version):
+def verify(directory, release_version, *, defer_macos_arm64=False):
     paths = sorted(directory.iterdir())
     expected = expected_targets()
+    if defer_macos_arm64:
+        if release_version != "1.1.0":
+            raise ValueError("Staged Apple silicon uploads apply only to 1.1.0")
+        expected = {target for target in expected if target[1] != "macosx_arm64"}
     seen = set()
     sources = []
+    extensions = ["pycwr/core/RadarGridC"]
+    if Version(release_version).release[:2] >= (1, 1):
+        extensions.append("pycwr/io/_codes")
     for path in paths:
         if path.name.endswith(".tar.gz"):
             sources.append(parse_sdist_filename(path.name))
@@ -50,9 +58,10 @@ def verify(directory, release_version):
         seen.add(target)
         suffix = ".pyd" if target[1].startswith("win_") else ".so"
         with zipfile.ZipFile(path) as archive:
-            if not any(entry.startswith("pycwr/core/RadarGridC.") and entry.endswith(suffix)
-                       for entry in archive.namelist()):
-                raise ValueError(f"Missing compiled RadarGridC extension in {path.name}")
+            for module in extensions:
+                if not any(entry.startswith(module + ".") and entry.endswith(suffix)
+                           for entry in archive.namelist()):
+                    raise ValueError(f"Missing compiled {module} extension in {path.name}")
     if len(sources) != 1 or sources[0][0] != "pycwr" or str(sources[0][1]) != release_version:
         raise ValueError(f"Expected exactly one source distribution for {release_version}")
     if seen != expected:
@@ -63,4 +72,8 @@ def verify(directory, release_version):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("release_version")
+    parser.add_argument("--defer-macos-arm64", action="store_true")
+    verify(**vars(parser.parse_args()))

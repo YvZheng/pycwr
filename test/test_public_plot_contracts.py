@@ -30,6 +30,15 @@ class PublicPlotContracts(unittest.TestCase):
     def tearDown(self):
         plt.close("all")
 
+    def test_zoomed_ppi_has_ticks_inside_each_axis(self):
+        from pycwr.draw import plot_ppi
+
+        ax = plot_ppi(self.radar, field="dBZ", extent_km=(-48, -36, 24, 26)).ax
+        for ticks, (low, high) in ((ax.get_xticks(), ax.get_xlim()), (ax.get_yticks(), ax.get_ylim())):
+            visible = ticks[(ticks >= low) & (ticks <= high)]
+            self.assertGreaterEqual(visible.size, 3)
+            self.assertLessEqual(visible.size, 10)
+
     @staticmethod
     def _map_options():
         try:
@@ -161,9 +170,14 @@ class PublicPlotContracts(unittest.TestCase):
         from pycwr.draw import Graph, RadarDisplay
         self.assertTrue(issubclass(RadarDisplay, Graph))
         graph = Graph(self.radar)
+
+        def single_sweep_rhi(ax):
+            with self.assertWarnsRegex(UserWarning, "PPI.*azimuth"):
+                return graph.plot_rhi(ax, 0, "ZDR", continuously=True)
+
         calls = (
             lambda ax: graph.plot_ppi(ax, 1, "reflectivity", cbar_ticks=[0, 20, 40], cbar_ticklabels=["low", "medium", "high"]),
-            lambda ax: graph.plot_rhi(ax, 0, "ZDR", continuously=True),
+            single_sweep_rhi,
             lambda ax: graph.plot_vcs(ax, self.start, self.end, "dBZ"),
             lambda ax: graph.plot_crf(ax),
             lambda ax: graph.plot_cappi(ax, level_height=200.0),
@@ -247,6 +261,9 @@ retrieval = xr.Dataset({name: ('point', values) for name, values in {
 fig, ax = plt.subplots()
 Graph(radar).plot_vvp(ax, 0, retrieval=retrieval, background_field='ZDR')
 fig.canvas.draw()
+assert ax._pycwr_last_mappable.cmap.name == 'pycwr_zdr'
+assert ax._pycwr_last_mappable.norm.boundaries[0] == -4
+Graph(radar).plot_vvp(ax, 0, retrieval=retrieval, background_field='ZDR', background_cmap='pyart_RefDiff')
 assert ax._pycwr_last_mappable.cmap.name == 'copy_pyart_RefDiff'
 assert 'pyart' not in __import__('sys').modules
 plt.close(fig)

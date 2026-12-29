@@ -5,15 +5,13 @@ from pathlib import Path
 
 import numpy as np
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import ZA202, require_archive
+else:
+    from _archive_samples import ZA202, require_archive
+
 
 class WSR98DSplitSweepRegressionTests(unittest.TestCase):
-    @staticmethod
-    def _sample_path():
-        return (
-            Path(__file__).resolve().parents[2]
-            / "Z_RADR_I_ZA202_20250819095753_O_DOR_YLD2-D_CAP_FMT.bin.bz2"
-        )
-
     def _require_pyart(self):
         try:
             return importlib.import_module("pyart")
@@ -23,9 +21,7 @@ class WSR98DSplitSweepRegressionTests(unittest.TestCase):
     def test_reader_merges_split_low_level_sweeps(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("ZA202 split-sweep sample is not available in this workspace")
+        sample = require_archive(ZA202)
 
         prd = read_auto(str(sample))
         self.assertEqual(int(prd.nsweeps), 9)
@@ -44,9 +40,7 @@ class WSR98DSplitSweepRegressionTests(unittest.TestCase):
     def test_pyart_and_xradar_exports_keep_standard_views_without_merging_storage(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("ZA202 split-sweep sample is not available in this workspace")
+        sample = require_archive(ZA202)
 
         prd = read_auto(str(sample))
         radar = prd.to_pyart_radar(use_external=False, force_rebuild=True)
@@ -63,9 +57,7 @@ class WSR98DSplitSweepRegressionTests(unittest.TestCase):
     def test_wsr98d_roundtrip_preserves_corrected_variables(self):
         from pycwr.io import read_WSR98D, read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("ZA202 split-sweep sample is not available in this workspace")
+        sample = require_archive(ZA202)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -91,9 +83,7 @@ class WSR98DSplitSweepRegressionTests(unittest.TestCase):
         pyart = self._require_pyart()
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("ZA202 split-sweep sample is not available in this workspace")
+        sample = require_archive(ZA202)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -115,9 +105,7 @@ class WSR98DSplitSweepRegressionTests(unittest.TestCase):
         from pycwr.core.NRadar import grid_3d_network_xy
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("ZA202 split-sweep sample is not available in this workspace")
+        sample = require_archive(ZA202)
 
         prd = read_auto(str(sample))
         processed = prd.apply_dualpol_qc(inplace=False)

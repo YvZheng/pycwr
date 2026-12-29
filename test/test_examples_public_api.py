@@ -13,40 +13,19 @@ from unittest import mock
 import matplotlib
 import numpy as np
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import Z9046, Z9047, Z9280, require_archive
+else:
+    from _archive_samples import Z9046, Z9047, Z9280, require_archive
+
 matplotlib.use("Agg")
 
 
 class PublicApiSampleTests(unittest.TestCase):
-    @staticmethod
-    def _repo_root():
-        return Path(__file__).resolve().parents[2]
-
-    @classmethod
-    def _sample_z9046(cls):
-        return (
-            cls._repo_root()
-            / "Z9046"
-            / "Z_RADR_I_Z9046_20260317065928_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
-    @classmethod
-    def _sample_z9047(cls):
-        return (
-            cls._repo_root()
-            / "Z9047"
-            / "Z_RADR_I_Z9047_20260317065837_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
-    @classmethod
-    def _sample_z9280(cls):
-        return cls._repo_root() / "Z_RADR_I_Z9280_20250402034600_O_DOR-CUT_SAD_CAP_5_1_FMT.bin.bz2"
-
     def test_prd_summary_and_available_fields(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         summary = prd.summary()
@@ -62,9 +41,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_format_specific_reader_example_matches_read_auto(self):
         from pycwr.io import read_WSR98D, read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         auto_prd = read_auto(str(sample))
         direct_prd = read_WSR98D(str(sample))
@@ -82,9 +59,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_native_reflectivity_example(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         default_field = prd.get_sweep_field(0, "dBZ")
@@ -100,9 +75,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_product_generation_example(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         x = np.arange(-20_000.0, 20_001.0, 10_000.0)
@@ -125,9 +98,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_lonlat_product_generation_example(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         lon0 = float(prd.scan_info["longitude"].values)
@@ -155,9 +126,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_export_examples_without_external_pyart_dependency(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         legacy_radar = prd.to_pyart_radar(use_external=False, field_names=["dBZ"], force_rebuild=True)
@@ -180,9 +149,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_sorted_sweep_field_cache_on_real_sample(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         first = prd.get_sweep_field(0, "dBZ", sort_by_azimuth=True)
@@ -195,9 +162,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_real_sample_regression_fingerprint(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         field = np.asarray(prd.fields[0]["dBZ"].values, dtype=np.float64)
@@ -218,9 +183,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_z9280_cut_sample_is_readable(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9280()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9280)
 
         prd = read_auto(str(sample))
 
@@ -238,9 +201,7 @@ class PublicApiSampleTests(unittest.TestCase):
     def test_extract_rhi_matches_sorted_field_interpolation(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         target_azimuth = 0.0
@@ -287,11 +248,12 @@ class PublicApiSampleTests(unittest.TestCase):
         except ImportError as exc:  # pragma: no cover
             self.skipTest(f"map plotting dependencies are unavailable: {exc}")
 
-        sample = self._sample_z9280()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9280)
+
+        import pycwr
 
         script = """
+import sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -299,22 +261,21 @@ from cartopy import crs as ccrs
 from pycwr.io import read_auto
 from pycwr.draw.RadarPlot import GraphMap
 
-sample = r\"\"\"%s\"\"\"
-prd = read_auto(sample)
+prd = read_auto(sys.argv[1])
 fig = plt.figure()
 try:
     ax = fig.add_subplot(111, projection=ccrs.PlateCarree())
     GraphMap(prd, ccrs.PlateCarree()).plot_ppi_map(ax, 0, "dBZ")
 finally:
     plt.close(fig)
-""" % sample
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            env=os.environ.copy(),
-            capture_output=True,
-            text=True,
-        )
+"""
+        # Use the parent's package even when testing a wheel outside the checkout.
+        env = dict(os.environ, PYTHONPATH=str(Path(pycwr.__file__).resolve().parents[1]))
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(sample)],
+                cwd=directory, env=env, capture_output=True, text=True, timeout=60,
+            )
         self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
 
     def test_missing_velocity_field_reports_field_error_on_z9280(self):
@@ -327,9 +288,7 @@ finally:
         from pycwr.draw.RadarPlot import GraphMap
         from pycwr.io import read_auto
 
-        sample = self._sample_z9280()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9280)
 
         prd = read_auto(str(sample))
         fig = plt.figure()
@@ -344,9 +303,7 @@ finally:
         from pycwr.draw import plot_ppi
         from pycwr.io import read_auto
 
-        sample = self._sample_z9280()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9280)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -365,9 +322,7 @@ finally:
         from pycwr.draw import plot_ppi_map
         from pycwr.io import read_auto
 
-        sample = self._sample_z9280()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9280)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -381,9 +336,7 @@ finally:
         from pycwr.draw import plot, plot_ppi, plot_rhi, plot_section
         from pycwr.io import read_auto
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -433,9 +386,7 @@ finally:
         from pycwr.io import read_auto
         from pycwr.retrieve import retrieve_vad, retrieve_vvp, retrieve_wind_volume_xy
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         vad = retrieve_vad(prd, sweeps=0, max_range_km=40.0, gate_step=4)
@@ -493,9 +444,7 @@ finally:
         except ImportError as exc:  # pragma: no cover
             self.skipTest(f"Flask viewer dependencies are unavailable: {exc}")
 
-        sample = self._sample_z9046()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         app = create_app(allowed_roots=[sample.parent], auth_token="sample-token")
         client = app.test_client()
@@ -534,10 +483,8 @@ finally:
         if os.environ.get("PYCWR_RUN_SLOW_SAMPLE_TESTS") != "1":
             self.skipTest("set PYCWR_RUN_SLOW_SAMPLE_TESTS=1 to run slow real-sample network tests")
 
-        sample_a = self._sample_z9046()
-        sample_b = self._sample_z9047()
-        if not sample_a.exists() or not sample_b.exists():
-            self.skipTest("network sample radar files are not available in this workspace")
+        sample_a = require_archive(Z9046)
+        sample_b = require_archive(Z9047)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             output_path = Path(tmpdir) / "network.nc"

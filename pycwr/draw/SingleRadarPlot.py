@@ -5,9 +5,11 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MultipleLocator
 
 from ._plot_core import (
+    ColorbarOptions as ColorbarOptions,
+    PlotStyle as PlotStyle,
+    color_options,
     CartesianReferenceOptions,
-    ColorbarOptions,
-    PlotStyle,
+    array_style,
     add_cartesian_reference,
     as_numpy,
     create_standard_axes,
@@ -64,6 +66,7 @@ class RadarGraph(object):
             colorbar_ticks=colorbar_ticks,
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(self.NRadar, sweep)
@@ -124,6 +127,7 @@ class RadarGraph(object):
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
             colorbar_cax=cx,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(NRadar, sweep)
@@ -250,18 +254,7 @@ class RadarGraph(object):
         **kwargs
     ):
         extent_km = max_range
-        style = PlotStyle(
-            cmap=cmap or "viridis",
-            value_range=normvar,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=True,
-                orientation=orient,
-                label=clabel,
-                cax=cx,
-            ),
-        )
+        style = array_style(radar_data, cmap, normvar, cmap_bins, continuously, orient, clabel, cx, kwargs)
         return plot_cartesian(
             ax,
             x,

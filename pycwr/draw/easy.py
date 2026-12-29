@@ -258,7 +258,7 @@ def plot_wind_profile(
 
 def plot_vvp(
     radar_or_retrieval,
-    sweep=0,
+    sweep=None,
     ax=None,
     figsize=(8, 8),
     show=False,
@@ -269,7 +269,11 @@ def plot_vvp(
     field=None,
     **kwargs
 ):
-    """Plot a VVP dataset or retrieve winds from a selected velocity field (V or Vc)."""
+    """Plot VVP winds or retrieve them from a velocity field (V or Vc).
+
+    A new retrieval defaults to sweep 0. For a supplied retrieval, a radar
+    background follows its sweep metadata unless explicitly overridden.
+    """
     with _plot_axes(ax, figsize) as (fig, ax):
         if hasattr(radar_or_retrieval, "retrieve_vvp"):
             artist = Graph(radar_or_retrieval).plot_vvp(
@@ -284,7 +288,7 @@ def plot(
     radar,
     kind="ppi",
     field="dBZ",
-    sweep=0,
+    sweep=None,
     show=False,
     save=None,
     **kwargs
@@ -297,6 +301,8 @@ def plot(
     """
     if kind in ("vvp", "wind_profile") and field != "dBZ":
         kwargs["field"] = field
+    if sweep is None and kind in ("ppi", "ppi_map"):
+        sweep = 0
     if kind == "ppi":
         return plot_ppi(radar, field=field, sweep=sweep, show=show, save=save, **kwargs)
     if kind == "ppi_map":

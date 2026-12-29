@@ -147,3 +147,50 @@ class PlotForwardingTests(unittest.TestCase):
                 warnings.filterwarnings("error", category=UserWarning, message=".*RHI.*")
                 plot("V")
                 plot("reflectivity")
+
+    def test_precomputed_vvp_defaults_to_the_retrieved_sweep(self):
+        radar = wind.WindRetrievalTests._build_uniform_wind_prd()
+        result = radar.retrieve_vvp(1, az_num=9, bin_num=5, max_range_km=3)
+        result.attrs["sweep"] = np.int32(1)
+        options = dict(retrieval=result, background_field="dBZ")
+        expected = draw.plot_vvp(radar, sweep=1, **options).ax._pycwr_last_mappable.get_offsets()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            for plot, kwargs in ((draw.plot_vvp, {}), (draw.plot, {"kind": "vvp"})):
+                with self.subTest(plot=plot.__name__):
+                    actual = plot(radar, **options, **kwargs).ax._pycwr_last_mappable
+                    np.testing.assert_equal(actual.get_offsets(), expected)
+            _, ax = plt.subplots()
+            draw.Graph(radar).plot_vvp(ax, None, **options)
+            np.testing.assert_equal(ax._pycwr_last_mappable.get_offsets(), expected)
+            draw.plot_vvp(radar, sweep=-1, **options)
+        with self.assertWarnsRegex(UserWarning, "1.*0"):
+            other = draw.plot_vvp(radar, sweep=0, **options)
+        self.assertFalse(np.array_equal(other.ax._pycwr_last_mappable.get_offsets(), expected))
+
+    def test_precomputed_vvp_unverified_sweep(self):
+        radar = wind.WindRetrievalTests._build_uniform_wind_prd()
+        result = radar.retrieve_vvp(0, az_num=9, bin_num=5)
+        result.attrs.clear()
+        expected = draw.plot_vvp(radar, sweep=0, retrieval=result, background_field="V")
+        for value in (None, "1", True, 0.5, 2, -3):
+            if value is not None:
+                result.attrs["sweep"] = value
+            with self.subTest(sweep=value), self.assertWarnsRegex(UserWarning, "sweep 0"):
+                plot = draw.plot_vvp(radar, retrieval=result, background_field="V")
+                np.testing.assert_equal(plot.ax._pycwr_last_mappable.get_offsets(),
+                                        expected.ax._pycwr_last_mappable.get_offsets())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            draw.plot_vvp(result)
+            draw.plot_vvp(radar, sweep=1, retrieval=result, background_field="V")
+
+    def test_rhi_on_a_single_ppi_sweep_gives_guidance(self):
+        _, ax = plt.subplots()
+        with self.assertWarnsRegex(UserWarning, "PPI.*azimuth"):
+            mesh = draw.Graph(self.radar).plot_rhi(ax, 0, "dBZ")
+        self.assertEqual(mesh.get_array().size, self.radar.fields[0].dBZ.size)
+        rhi = sections.SectionExtractionTests()._build_rhi_prd()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            draw.Graph(rhi).plot_rhi(ax, 0, "dBZ")

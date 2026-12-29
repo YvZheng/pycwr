@@ -170,9 +170,14 @@ class PublicPlotContracts(unittest.TestCase):
         from pycwr.draw import Graph, RadarDisplay
         self.assertTrue(issubclass(RadarDisplay, Graph))
         graph = Graph(self.radar)
+
+        def single_sweep_rhi(ax):
+            with self.assertWarnsRegex(UserWarning, "PPI.*azimuth"):
+                return graph.plot_rhi(ax, 0, "ZDR", continuously=True)
+
         calls = (
             lambda ax: graph.plot_ppi(ax, 1, "reflectivity", cbar_ticks=[0, 20, 40], cbar_ticklabels=["low", "medium", "high"]),
-            lambda ax: graph.plot_rhi(ax, 0, "ZDR", continuously=True),
+            single_sweep_rhi,
             lambda ax: graph.plot_vcs(ax, self.start, self.end, "dBZ"),
             lambda ax: graph.plot_crf(ax),
             lambda ax: graph.plot_cappi(ax, level_height=200.0),

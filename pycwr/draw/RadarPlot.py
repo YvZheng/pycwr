@@ -1,4 +1,5 @@
 from dataclasses import replace
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -24,6 +25,7 @@ from ._plot_core import (
     PlotStyle,
     add_cartesian_reference,
     as_numpy,
+    as_scalar,
     default_colorbar_label as default_colorbar_label,
     default_section_title,
     default_sweep_title,
@@ -61,6 +63,27 @@ def _map_extent(extend, extent):
     if extend is not None and extent is not None:
         raise ValueError("Specify only one of extent and extend.")
     return extent if extent is not None else extend
+
+
+def _vvp_background_sweep(retrieval, sweep, count):
+    """Match a radar background to its VVP retrieval unless explicitly overridden."""
+    source = getattr(retrieval, "attrs", {}).get("sweep")
+    if isinstance(source, (int, np.integer)) and not isinstance(source, bool) and -count <= source < count:
+        if sweep is None:
+            return int(source)
+        if isinstance(sweep, (int, np.integer)) and int(sweep) % count != int(source) % count:
+            warnings.warn(
+                f"VVP retrieval uses sweep {source}. The requested background uses sweep {sweep}.",
+                UserWarning, stacklevel=3,
+            )
+    elif sweep is None:
+        warnings.warn(
+            "Cannot verify the VVP retrieval sweep. Using sweep 0 for the background. "
+            "Set sweep explicitly to select a background.",
+            UserWarning, stacklevel=3,
+        )
+        return 0
+    return sweep
 
 
 def _vvp_background(ax, field, style, max_range_km, alpha):
@@ -205,6 +228,13 @@ class Graph(object):
     ):
         _require_mpl_axes(ax)
         field, field_key = resolve_field_data(self.Radar, sweep_num, field_name, range_mode=range_mode)
+        scan = getattr(self.Radar, "scan_info", None)
+        if as_scalar(getattr(scan, "scan_type", None)) == "ppi":
+            warnings.warn(
+                "Graph.plot_rhi displays one PPI sweep. For a vertical section, use "
+                "draw.plot_rhi(..., azimuth=...) or Graph.plot_vcs(...).",
+                UserWarning, stacklevel=2,
+            )
         style = self._field_style(
             sweep_num,
             field_key,
@@ -515,7 +545,15 @@ class Graph(object):
         _require_mpl_axes(ax)
         options = color_options(kwargs)
         if retrieval is None:
+            if sweep is None:
+                sweep = 0
             retrieval = self.Radar.retrieve_vvp(sweep, field_name=field_name, range_mode=range_mode, **kwargs)
+        elif background_field is not None:
+            if self.Radar is None:
+                raise ValueError(
+                    "background_field requires radar data. Use plot_vvp(radar, retrieval=result, background_field=...)."
+                )
+            sweep = _vvp_background_sweep(retrieval, sweep, len(self.Radar.fields))
         x_km = np.asarray(retrieval["x"].values, dtype=np.float64) / 1000.0
         y_km = np.asarray(retrieval["y"].values, dtype=np.float64) / 1000.0
         u = np.asarray(retrieval["u"].values, dtype=np.float64)
@@ -523,10 +561,6 @@ class Graph(object):
         speed = np.asarray(retrieval["wind_speed"].values, dtype=np.float64)
         artist = None
         if background_field is not None:
-            if self.Radar is None:
-                raise ValueError(
-                    "background_field requires radar data. Use plot_vvp(radar, retrieval=result, background_field=...)."
-                )
             background_data, background_key = resolve_field_data(
                 self.Radar,
                 sweep,

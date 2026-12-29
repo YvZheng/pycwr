@@ -93,7 +93,7 @@ for index, fields in enumerate(pycwr.iter_sweeps(path, fields=["dBZ", "V"])):
 
 ### Sites and source flags (1.1.0 development version)
 
-Check `radar.metadata["original_container"]` for `CINRAD/SAB` or `WSR98D`. Legacy SA and SB records contain 2432 bytes per ray. Legacy CB records contain 4132. A CB radar can also produce WSR-98D files, as in the public Xi’an samples. See the [base data guide](radar_data_cn.md).
+Check `radar.metadata["original_container"]` for `CINRAD/SAB` or `WSR98D`. Legacy SA and SB records contain 2432 bytes per ray. Legacy CB records contain 4132. A CB radar can also produce WSR-98D files, as in the public Xi’an samples. Z9240 has `SC` in its filename and uses 3132-byte SAB records. Use `read_auto` to distinguish this layout from SC/CD 1.0. See the [base data guide](radar_data_cn.md).
 
 `radar.get_gate_mask(sweep, field_name, code, range_mode=None, sort_by_azimuth=False)` returns a boolean array on the grid of the corresponding `get_sweep_field` call. Codes 0 and 1 denote low signal and range folding, also accessible with `get_below_threshold` and `get_range_folded`. WSR-98D retains codes 2 (unscanned) and 4 (reserved). Unrecorded flags return an all-false array. Flagged gates decode to NaN. The non-mutating `ordered_az()` view uses the aligned grid in azimuth order.
 
@@ -396,19 +396,15 @@ The easy plotting functions return an `EasyPlotResult` with:
 
 - `plot_ppi(radar, field="dBZ", sweep=0, ...)`
 - `plot_ppi_map(radar, field="dBZ", sweep=0, ...)`
-- `plot_rhi(radar, field="dBZ", azimuth=..., ...)`
+- `plot_rhi(radar, azimuth=None, field="dBZ", ...)`
 - `plot_section(radar, start=..., end=..., field="dBZ", ...)`
 - `plot_section_lonlat(radar, start_lonlat=..., end_lonlat=..., field="dBZ", ...)`
-- `plot_vvp(radar, sweep=0, background_field="dBZ", ...)`
-- `plot_wind_profile(profile_or_radar, ...)`
+- `plot_vvp(radar_or_retrieval, sweep=None, ..., field=None, **kwargs)`
+- `plot_wind_profile(radar_or_profile, ..., field=None, **kwargs)`
 
-Recommended usage:
+For `plot_ppi_map`, pass `extent=(west, east, south, north)` in degrees. The legacy keyword `extend` remains valid on its own. For an observed RHI, omit the azimuth. For a section reconstructed from a PPI volume, specify the azimuth in degrees or use one of the two endpoint functions. Both endpoint functions accept `sample_spacing` in metres. Continuous fields use linear interpolation. Classes and flags use the nearest neighbour.
 
-- use `plot_ppi` for quick Cartesian PPI inspection
-- use `plot_ppi_map` when geographic context matters
-- use `plot_section` or `plot_section_lonlat` for vertical analysis
-- use `plot_vvp` for vector-field output from wind retrieval
-- use `plot_wind_profile` for `VWP` profile products
+For a new wind retrieval, select `field="V"` or `field="Vc"`. VVP defaults to sweep 0. With `plot_vvp(radar, retrieval=result, background_field="dBZ")` the background follows `result.attrs["sweep"]`. An explicit conflicting sweep raises a warning. Supplying a retrieval or profile skips the fit.
 
 ### Color scales and flags (1.1.0 development version)
 

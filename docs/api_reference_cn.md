@@ -81,7 +81,7 @@ for index, fields in enumerate(pycwr.iter_sweeps(path, fields=["dBZ", "V"])):
 
 ### 站点与原始标志（1.1.0 开发版）
 
-`radar.metadata["original_container"]` 可区分 `CINRAD/SAB` 和 `WSR98D`。站点型号与文件格式分开判断。固定记录的 SA、SB 为 2432 字节，CB 为 4132 字节。西安 CB 站的公开样本采用 WSR-98D。详见[基数据读写指南](radar_data_cn.md)。
+`radar.metadata["original_container"]` 可区分 `CINRAD/SAB` 和 `WSR98D`。固定记录的 SA、SB 为 2432 字节，CB 为 4132 字节。西安 CB 站的公开样本采用 WSR-98D。Z9240 文件名中有 `SC`，实际采用 3132 字节的 SAB 记录。用 `read_auto` 区分该布局和 SC/CD 1.0。详见[基数据读写指南](radar_data_cn.md)。
 
 `radar.get_gate_mask(sweep, field_name, code, range_mode=None, sort_by_azimuth=False)` 返回与同参数 `get_sweep_field` 对应的布尔矩阵。码 0 和 1 分别表示低信号和距离折叠，可直接调用 `get_below_threshold` 和 `get_range_folded`。WSR-98D 还保留码 2（未扫描）和 4（保留）。没有对应原始标志时返回全假矩阵。上述位置在解码后为 NaN。非原地的 `ordered_az()` 返回已按方位角排序的对齐网格视图。
 
@@ -383,19 +383,15 @@ easy 绘图函数统一返回 `EasyPlotResult`，其中包含：
 
 - `plot_ppi(radar, field="dBZ", sweep=0, ...)`
 - `plot_ppi_map(radar, field="dBZ", sweep=0, ...)`
-- `plot_rhi(radar, field="dBZ", azimuth=..., ...)`
+- `plot_rhi(radar, azimuth=None, field="dBZ", ...)`
 - `plot_section(radar, start=..., end=..., field="dBZ", ...)`
 - `plot_section_lonlat(radar, start_lonlat=..., end_lonlat=..., field="dBZ", ...)`
-- `plot_vvp(radar, sweep=0, background_field="dBZ", ...)`
-- `plot_wind_profile(profile_or_radar, ...)`
+- `plot_vvp(radar_or_retrieval, sweep=None, ..., field=None, **kwargs)`
+- `plot_wind_profile(radar_or_profile, ..., field=None, **kwargs)`
 
-建议：
+`plot_ppi_map` 用 `extent=(西, 东, 南, 北)` 指定经纬度范围，单位为度。旧参数 `extend` 可单独使用。绘制实测 RHI 时可省略方位角。从 PPI 体积扫描重建剖面时，需指定方位角（°）或用两种端点接口。端点接口接受沿线采样间距 `sample_spacing`（m）。连续量用线性插值，类别与标志取最近邻。
 
-- 快速看 PPI，用 `plot_ppi`
-- 需要地理背景，用 `plot_ppi_map`
-- 做垂直分析，用 `plot_section` 或 `plot_section_lonlat`
-- 看 VVP 矢量场，用 `plot_vvp`
-- 看 `VWP` 结果，用 `plot_wind_profile`
+新反演可用 `field="V"` 或 `field="Vc"` 选择径向速度，VVP 默认取第 0 层。`plot_vvp(radar, retrieval=result, background_field="dBZ")` 按 `result.attrs["sweep"]` 选择背景层。显式指定不同层时会发出警告。传入已有风场或风廓线时不再拟合。
 
 ### 色标与缺测（1.1.0 开发版）
 

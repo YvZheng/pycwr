@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import datetime
-import os
 import re
 import struct
+import warnings
 from collections import OrderedDict
 
 import numpy as np
 
+from ._output import _ensure_output_path, _volume_output
 from .util import _require_site_coordinates
 
 
@@ -57,16 +58,6 @@ def _ensure_ppi_volume(prd):
         raise ValueError("NEXRAD Level II export only supports ppi PRD volumes.")
 
 
-def _ensure_output_path(filename, overwrite=False):
-    path = os.path.abspath(filename)
-    if os.path.exists(path) and not overwrite:
-        raise FileExistsError("Output file already exists: %s" % path)
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    return path
-
-
 def _python_datetime(value):
     array = np.asarray(value)
     if np.issubdtype(array.dtype, np.datetime64):
@@ -81,8 +72,7 @@ def _compute_mjd(dt):
 
 
 def _compute_milliseconds(dt):
-    midnight = datetime.datetime(dt.year, dt.month, dt.day, tzinfo=dt.tzinfo)
-    return int((dt - midnight).total_seconds() * 1000)
+    return ((dt.hour * 60 + dt.minute) * 60 + dt.second) * 1000 + dt.microsecond // 1000
 
 
 def _normalize_icao(icao):
@@ -118,7 +108,9 @@ def _available_supported_fields(prd, supported_specs, field_names=None, strict=T
         selected = [name for name in supported_specs if _is_resolvable(name)]
     else:
         selected = []
-        for name in field_names:
+        if isinstance(field_names, str):
+            field_names = (field_names,)
+        for name in dict.fromkeys(field_names):
             if name not in supported_specs:
                 if strict:
                     raise ValueError("Field %s is not supported by this export format." % name)
@@ -130,8 +122,6 @@ def _available_supported_fields(prd, supported_specs, field_names=None, strict=T
             selected.append(name)
     for name in required:
         if name not in selected:
-            if field_names is None:
-                raise ValueError("Field %s is required by this export format." % name)
             raise ValueError("Field %s is required by this export format." % name)
     if not selected:
         raise ValueError("No exportable fields are available for this format.")
@@ -150,16 +140,33 @@ def _sweep_state(isweep, iray, rays_per_sweep, nsweeps):
     return 1
 
 
-def _get_prd_ray(prd, sweep, field_name, iray):
-    source_name = field_name
-    if hasattr(prd, "resolve_field_name"):
-        source_name = prd.resolve_field_name(field_name, sweep=sweep, range_mode=None, required=False)
-    if source_name is None:
-        raise KeyError(field_name)
-    field = prd.get_sweep_field(sweep, source_name, range_mode=None)
-    values = np.asarray(field.values[iray], dtype=np.float32)
-    ranges = np.asarray(field["range"].values, dtype=np.float64)
-    return values, ranges
+def _sweep_moments(prd, sweep, names):
+    """Resolve each moment and validate its own gate geometry once per sweep."""
+    moments = {}
+    for name in names:
+        source = name
+        if hasattr(prd, "resolve_field_name"):
+            source = prd.resolve_field_name(name, sweep=sweep, range_mode=None, required=False)
+        if source is None:
+            raise KeyError(name)
+        field = prd.get_sweep_field(sweep, source, range_mode=None)
+        values = np.asarray(field.values)
+        ranges = field["range"].values
+        if values.shape != (prd.scan_info["rays_per_sweep"].values[sweep], len(ranges)):
+            raise ValueError(f"Invalid {name} dimensions in sweep {sweep}.")
+        moments[name] = values, _range_geometry(ranges)
+    return moments
+
+
+def _unambiguous_range_codes(prd):
+    """Both message formats store the instrument range in units of 100 m."""
+    if "unambiguous_range" not in prd.scan_info:
+        return np.zeros(int(prd.nsweeps), dtype=np.int16)
+    distances = np.asarray(prd.scan_info["unambiguous_range"].values, dtype=np.float64)
+    codes = np.rint(np.where(np.isfinite(distances), distances, 0.0) / 100.0)
+    if np.any(distances < 0) or np.any(codes > 32767):
+        raise ValueError("Unambiguous range exceeds the NEXRAD encoding range.")
+    return codes.astype(np.int16)
 
 
 def _range_geometry(range_values):
@@ -186,9 +193,11 @@ def _range_geometry(range_values):
 
 def _encode_quantized(values, scale, offset, max_code, missing_code=0, word_size=8):
     # Match the quantization used to choose the volume offset, including ties.
-    codes = np.rint(np.asarray(values, dtype=np.float64) * float(scale)) + float(offset)
+    with np.errstate(over="ignore", invalid="ignore"):
+        codes = np.rint(np.asarray(values, dtype=np.float64) * float(scale)) + float(offset)
+    # Codes 0 and 1 represent missing or range-folded data, never observations.
+    np.clip(codes, 2, max_code, out=codes)
     codes[~np.isfinite(values)] = missing_code
-    codes = np.clip(codes.astype(np.int64), 0, max_code)
     if word_size == 8:
         return codes.astype(np.uint8).tobytes()
     if word_size == 16:
@@ -196,17 +205,14 @@ def _encode_quantized(values, scale, offset, max_code, missing_code=0, word_size
     raise ValueError("Unsupported word size: %s" % word_size)
 
 
-def _fit_msg31_field_specs(prd, field_names):
+def _fit_msg31_field_specs(sweeps, field_names):
     """Choose one lossless quantization layout per moment for the entire volume."""
     fitted = {}
     for name in field_names:
         spec = dict(NEXRAD_MSG31_FIELD_SPECS[name])
         bounds = []
-        for sweep in range(int(prd.nsweeps)):
-            source = prd.resolve_field_name(name, sweep=sweep, range_mode=None, required=False)
-            if source is None:
-                continue
-            values = np.asarray(prd.get_sweep_field(sweep, source, range_mode=None).values)
+        for moments in sweeps:
+            values, _ = moments[name]
             finite = values[np.isfinite(values)]
             if finite.size:
                 bounds.extend((float(finite.min()), float(finite.max())))
@@ -249,7 +255,7 @@ def _pack_msg31_moment_block(moment_name, values, first_gate, gate_spacing, scal
     return block
 
 
-def _pack_msg31_radial(prd, sweep, iray, field_names, seq_id, field_specs=None):
+def _pack_msg31_radial(prd, sweep, iray, moments, seq_id, field_specs, range_code):
     azimuth = float(prd.fields[sweep].azimuth.values[iray])
     elevation = float(prd.fields[sweep].elevation.values[iray])
     dt = _python_datetime(prd.fields[sweep].time.values[iray])
@@ -264,13 +270,9 @@ def _pack_msg31_radial(prd, sweep, iray, field_names, seq_id, field_specs=None):
     vcp = int(np.asarray(prd.metadata.get("volume_number", 0)))
 
     moment_blocks = []
-    max_range_m = 0.0
-    for field_name in field_names:
-        spec = (NEXRAD_MSG31_FIELD_SPECS if field_specs is None else field_specs)[field_name]
-        values, ranges = _get_prd_ray(prd, sweep, field_name, iray)
-        first_gate, gate_spacing = _range_geometry(ranges)
-        if ranges.size:
-            max_range_m = max(max_range_m, float(ranges[-1]))
+    for name, (data, (first_gate, gate_spacing)) in moments.items():
+        spec = field_specs[name]
+        values = data[iray]
         moment_blocks.append(
             _pack_msg31_moment_block(
                 spec["moment"],
@@ -352,7 +354,7 @@ def _pack_msg31_radial(prd, sweep, iray, field_names, seq_id, field_specs=None):
         b"R",
         b"RAD",
         20,
-        int(round(max_range_m / 100.0)),
+        range_code,
         0.0,
         0.0,
         int(round(nyquist * 100.0)),
@@ -446,7 +448,9 @@ def write_nexrad_level2_msg31(prd, filename, field_names=None, strict=True, over
     _require_site_coordinates(prd)
     path = _ensure_output_path(filename, overwrite=overwrite)
     selected_fields = _available_supported_fields(prd, NEXRAD_MSG31_FIELD_SPECS, field_names=field_names, strict=strict)
-    field_specs = _fit_msg31_field_specs(prd, selected_fields)
+    sweeps = [_sweep_moments(prd, i, selected_fields) for i in range(int(prd.nsweeps))]
+    field_specs = _fit_msg31_field_specs(sweeps, selected_fields)
+    range_codes = _unambiguous_range_codes(prd)
     start_time = _python_datetime(prd.scan_info["start_time"].values)
     volume_header = struct.pack(
         VOLUME_HEADER_FMT,
@@ -457,38 +461,73 @@ def write_nexrad_level2_msg31(prd, filename, field_names=None, strict=True, over
         _normalize_icao(icao),
     )
     seq_id = 0
-    with open(path, "wb") as handle:
+    with _volume_output(path, overwrite) as handle:
         handle.write(volume_header)
         handle.write(b"\x00" * COMPRESSION_RECORD_SIZE)
         handle.write(_pack_msg5(prd, icao))
         for sweep in range(int(prd.nsweeps)):
             rays_per_sweep = int(prd.scan_info["rays_per_sweep"].values[sweep])
             for iray in range(rays_per_sweep):
-                radial, seq_id = _pack_msg31_radial(prd, sweep, iray, selected_fields, seq_id, field_specs=field_specs)
+                radial, seq_id = _pack_msg31_radial(
+                    prd, sweep, iray, sweeps[sweep], seq_id, field_specs, range_codes[sweep]
+                )
                 handle.write(radial)
     return path
 
 
-def _pack_msg1_radial(prd, sweep, iray, seq_id):
+def _msg1_sweeps(prd):
+    """Reserve separate surveillance and Doppler blocks in the fixed record."""
+    capacity = RECORD_SIZE - MSG_HEADER_SIZE - MSG1_HEADER_SIZE - 4
+    sweeps = []
+    truncated = set()
+    clipped = set()
+    for sweep in range(int(prd.nsweeps)):
+        fields = _sweep_moments(prd, sweep, NEXRAD_MSG1_FIELD_SPECS)
+        ref, ref_grid = fields["dBZ"]
+        vel, dop_grid = fields["V"]
+        sw, width_grid = fields["W"]
+        if dop_grid != width_grid or vel.shape != sw.shape:
+            raise ValueError("MSG1 velocity and spectrum width must share the same range grid.")
+        nr, nd = ref.shape[1], vel.shape[1]
+        if nr + 2 * nd > capacity:
+            # Keep the historical common cutoff for equally long fields.
+            # Give unused space from a shorter field to the longer grid.
+            ref_count = max(capacity // 3, capacity - 2 * nd)
+            dop_count = max(capacity // 3, (capacity - nr) // 2)
+            ref = ref[:, :ref_count]
+            vel, sw = vel[:, :dop_count], sw[:, :dop_count]
+            truncated.add(f"dBZ {nr} to {ref.shape[1]}, V/W {nd} to {vel.shape[1]}")
+        for name, data in (("dBZ", ref), ("V", vel), ("W", sw)):
+            spec = NEXRAD_MSG1_FIELD_SPECS[name]
+            finite = data[np.isfinite(data)]
+            if finite.size:
+                with np.errstate(over="ignore"):
+                    bounds = np.rint(np.array([finite.min(), finite.max()], dtype=np.float64) * spec["scale"])
+                if bounds[0] + spec["offset"] < 2 or bounds[1] + spec["offset"] > 255:
+                    clipped.add(name)
+        sweeps.append((ref, vel, sw, ref_grid, dop_grid))
+    message = "NEXRAD MSG1 does not store site coordinates."
+    if truncated:
+        message += " Fixed record size truncates gates (" + " / ".join(sorted(truncated)) + ")."
+    if clipped:
+        message += " Fixed 8-bit encoding clips values in " + ", ".join(sorted(clipped)) + "."
+    warnings.warn(message + " Use MSG31 to retain site coordinates and full gate counts.",
+                  UserWarning, stacklevel=3)
+    return sweeps
+
+
+def _pack_msg1_radial(prd, sweep, iray, seq_id, moments, range_code):
     rays_per_sweep = int(prd.scan_info["rays_per_sweep"].values[sweep])
     radial_state = _sweep_state(sweep, iray, rays_per_sweep, int(prd.nsweeps))
     dt = _python_datetime(prd.fields[sweep].time.values[iray])
     mjd = _compute_mjd(dt)
     milliseconds = _compute_milliseconds(dt)
     nyquist = float(prd.scan_info["nyquist_velocity"].values[sweep]) if "nyquist_velocity" in prd.scan_info else 0.0
-    unambiguous_range = float(prd.scan_info["unambiguous_range"].values[sweep]) if "unambiguous_range" in prd.scan_info else 0.0
     azimuth = float(prd.fields[sweep].azimuth.values[iray])
     elevation = float(prd.fields[sweep].elevation.values[iray])
 
-    ref_values, ref_ranges = _get_prd_ray(prd, sweep, "dBZ", iray)
-    vel_values, vel_ranges = _get_prd_ray(prd, sweep, "V", iray)
-    sw_values, sw_ranges = _get_prd_ray(prd, sweep, "W", iray)
-    first_gate, gate_spacing = _range_geometry(ref_ranges)
-    max_gates = (RECORD_SIZE - MSG_HEADER_SIZE - MSG1_HEADER_SIZE - 4) // 3
-    ngates = min(len(ref_values), len(vel_values), len(sw_values), max_gates)
-    ref_values = ref_values[:ngates]
-    vel_values = vel_values[:ngates]
-    sw_values = sw_values[:ngates]
+    ref, vel, sw, (first_ref, step_ref), (first_dop, step_dop) = moments
+    nr, nd = ref.shape[1], vel.shape[1]
 
     msg_header = struct.pack(
         ">HBBHHIHH",
@@ -506,23 +545,23 @@ def _pack_msg1_radial(prd, sweep, iray, seq_id):
         MSG1_HEADER_FMT,
         milliseconds,
         mjd,
-        int(round(unambiguous_range / 100.0)),
+        range_code,
         max(0, min(0xFFFF, int(round(azimuth / angle_scale)))),
         iray + 1,
         radial_state,
         max(0, min(0xFFFF, int(round(elevation / angle_scale)))),
         sweep + 1,
-        first_gate,
-        first_gate,
-        gate_spacing,
-        gate_spacing,
-        ngates,
-        ngates,
+        first_ref,
+        first_dop,
+        step_ref,
+        step_dop,
+        nr,
+        nd,
         0,
         0.0,
         MSG1_HEADER_SIZE,
-        MSG1_HEADER_SIZE + ngates,
-        MSG1_HEADER_SIZE + 2 * ngates,
+        MSG1_HEADER_SIZE + nr,
+        MSG1_HEADER_SIZE + nr + nd,
         2,
         0,
         b"\x00" * 8,
@@ -538,9 +577,9 @@ def _pack_msg1_radial(prd, sweep, iray, seq_id):
     radial = bytearray()
     radial += msg_header
     radial += msg1_header
-    radial += _encode_quantized(ref_values, 2.0, 66.0, 255, word_size=8)
-    radial += _encode_quantized(vel_values, 2.0, 129.0, 255, word_size=8)
-    radial += _encode_quantized(sw_values, 2.0, 129.0, 255, word_size=8)
+    radial += _encode_quantized(ref[iray], 2.0, 66.0, 255, word_size=8)
+    radial += _encode_quantized(vel[iray], 2.0, 129.0, 255, word_size=8)
+    radial += _encode_quantized(sw[iray], 2.0, 129.0, 255, word_size=8)
     radial += struct.pack(">I", 0xFFFFFFFF)
     if len(radial) > RECORD_SIZE:
         raise ValueError("MSG1 radial exceeds fixed record size.")
@@ -549,6 +588,11 @@ def _pack_msg1_radial(prd, sweep, iray, seq_id):
 
 
 def write_nexrad_level2_msg1(prd, filename, field_names=None, strict=True, overwrite=False, icao=None):
+    """Write fixed-size MSG1 records and report any clipping before opening the file.
+
+    MSG1 has no site coordinates and shares 2312 bytes among dBZ, V and W.
+    Use MSG31 for complete moments when these limits would discard observations.
+    """
     _ensure_ppi_volume(prd)
     _available_supported_fields(
         prd,
@@ -558,6 +602,8 @@ def write_nexrad_level2_msg1(prd, filename, field_names=None, strict=True, overw
         required_fields=("dBZ", "V", "W"),
     )
     path = _ensure_output_path(filename, overwrite=overwrite)
+    range_codes = _unambiguous_range_codes(prd)
+    sweeps = _msg1_sweeps(prd)
     start_time = _python_datetime(prd.scan_info["start_time"].values)
     volume_header = struct.pack(
         VOLUME_HEADER_FMT,
@@ -569,12 +615,14 @@ def write_nexrad_level2_msg1(prd, filename, field_names=None, strict=True, overw
     )
     compression_record = struct.pack(">I", 0) + struct.pack(">H", RECORD_SIZE) + (b"\x00" * 6)
     seq_id = 0
-    with open(path, "wb") as handle:
+    with _volume_output(path, overwrite) as handle:
         handle.write(volume_header)
         handle.write(compression_record)
         for sweep in range(int(prd.nsweeps)):
             rays_per_sweep = int(prd.scan_info["rays_per_sweep"].values[sweep])
             for iray in range(rays_per_sweep):
-                radial, seq_id = _pack_msg1_radial(prd, sweep, iray, seq_id)
+                radial, seq_id = _pack_msg1_radial(
+                    prd, sweep, iray, seq_id, sweeps[sweep], range_codes[sweep]
+                )
                 handle.write(radial)
     return path

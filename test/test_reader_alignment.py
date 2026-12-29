@@ -37,7 +37,9 @@ class ReaderAlignmentTests(unittest.TestCase):
             np.testing.assert_equal(fields["dBZ"], expected)
 
     def test_unknown_site_never_inherits_nanjing_metadata(self):
-        for name in ("radar.bin", "Z0000_20260329064800.bin"):
+        for name in ("radar.bin", "Z0000_20260329064800.bin", "Z_RADR_I_ZB9250_20140713102331.bin",
+                     "vol_ZA702_9250_20240609.bin", "Z9200_Z9250.bin", "9200_9250.bin",
+                     r"C:\Z9200\20160701001000.bin", rb"\\server\Z9250\20160701001000.bin"):
             with self.subTest(name=name):
                 with self.assertRaises(UnknownStationError):
                     get_radar_info(name)
@@ -50,6 +52,25 @@ class ReaderAlignmentTests(unittest.TestCase):
                     self.assertTrue(np.isnan(radar.scan_info[field].item()))
                 self.assertTrue(np.isnan(radar.fields[0].lon.values).all())
                 self.assertTrue(np.isfinite(radar.fields[0].dBZ.values).any())
+
+    def test_known_site_without_name_keeps_station_code(self):
+        stream = io.BytesIO(sab_fixture())
+        stream.name = r"C:\Z9200\Z9572_20160701001000.bin"
+        radar = read_auto(stream)
+        self.assertEqual(radar.sitename, "Z9572")
+        self.assertEqual(radar.metadata["site_code"], "Z9572")
+        self.assertAlmostEqual(radar.scan_info.longitude.item(), get_radar_info("Z9572.bin")[1])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "volume.bin.bz2"
+            radar.to_wsr98d(path)
+            restored = read_auto(path)
+        self.assertEqual(restored.sitename, "Z9572")
+        self.assertEqual(restored.metadata["site_code"], "Z9572")
+
+    def test_invalid_user_coordinates_are_rejected(self):
+        for key, value in (("station_lat", 111.0), ("station_lon", 999.0), ("station_alt", np.inf)):
+            with self.assertRaisesRegex(ValueError, key):
+                read_auto(io.BytesIO(sab_fixture()), **{key: value})
 
     def test_missing_location_stops_geolocated_exports_and_compositing(self):
         from pycwr.interp import RadarInterp

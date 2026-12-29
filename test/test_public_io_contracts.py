@@ -319,12 +319,32 @@ class SyntheticReaderContracts(unittest.TestCase):
                 self.assertEqual(stream.tell(), 19)
 
     def test_public_readers_accept_file_like_inputs(self):
-        from pycwr.io import read_auto
+        from pycwr import io as readers
+
         for family, payload in [('CC', cc_fixture()), ('SC', sc_fixture()),
-                                ('SAB', sab_fixture()), ('PA', pa_fixture())]:
+                                ('SAB', sab_fixture()), ('PA', pa_fixture()),
+                                ('WSR98D', wsr98d_fixture())]:
             with self.subTest(family=family):
-                radar = read_auto(io.BytesIO(payload), station_lon=120, station_lat=30, station_alt=100)
-                self.assertEqual(radar.nrays, 2)
+                stream = io.BytesIO(payload)
+                stream.seek(19)
+                for read in (readers.read_auto, getattr(readers, 'read_' + family)):
+                    radar = read(stream, station_lon=120, station_lat=30, station_alt=100)
+                    self.assertEqual(radar.nrays, 2)
+                    self.assertFalse(stream.closed)
+                    self.assertEqual(stream.tell(), 19)
+
+    def test_malformed_input_preserves_callers_stream(self):
+        from pycwr import io as readers
+
+        for read in (readers.read_auto, readers.read_CC, readers.read_SC, readers.read_SAB,
+                     readers.read_PA, readers.read_WSR98D):
+            with self.subTest(reader=read.__name__):
+                stream = io.BytesIO(b'RSTM' + bytes(12))
+                stream.seek(5)
+                with self.assertRaises(ValueError):
+                    read(stream)
+                self.assertFalse(stream.closed)
+                self.assertEqual(stream.tell(), 5)
 
 
 class InteropPublicContracts(unittest.TestCase):

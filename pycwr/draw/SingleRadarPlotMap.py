@@ -4,9 +4,11 @@
 import matplotlib.pyplot as plt
 
 from ._plot_core import (
+    ColorbarOptions as ColorbarOptions,
+    PlotStyle as PlotStyle,
+    color_options,
     MapOptions,
-    PlotStyle,
-    ColorbarOptions,
+    array_style,
     as_numpy,
     ccrs,
     create_standard_axes,
@@ -64,6 +66,7 @@ class RadarGraphMap(object):
             colorbar_ticks=colorbar_ticks,
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(self.NRadar, sweep)
@@ -123,6 +126,7 @@ class RadarGraphMap(object):
             colorbar_ticklabels=colorbar_ticklabels,
             colorbar_label=clabel,
             colorbar_cax=cax,
+            source_gates=True, range_mode=range_mode, **color_options(kwargs),
         )
         if title is None:
             title = default_sweep_title(NRadar, sweep)
@@ -261,18 +265,7 @@ class RadarGraphMap(object):
         map_options=None,
         **kwargs
     ):
-        style = PlotStyle(
-            cmap=cmap or "viridis",
-            value_range=normvar,
-            bins=cmap_bins,
-            continuous=continuously,
-            colorbar=ColorbarOptions(
-                visible=True,
-                orientation=orient,
-                label=clabel,
-                cax=cx,
-            ),
-        )
+        style = array_style(radar_data, cmap, normvar, cmap_bins, continuously, orient, clabel, cx, kwargs)
         local_map_options = map_options or MapOptions(data_crs=projection)
         mesh = plot_map(
             ax,

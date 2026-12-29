@@ -70,6 +70,16 @@ def main() -> int:
 
     if args.require_compiled:
         from pycwr.core import RadarGrid, RadarGridC
+        from pycwr.io import _codes
+
+        decoder_path = str(_codes.__file__)
+        if not any(decoder_path.endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES):
+            raise RuntimeError(f"Expected compiled decoder extension, got: {decoder_path}")
+        encoded = np.array([[0, 0, 1, 2, 255, 255]], dtype=np.uint8)
+        values = np.empty((1, 3), dtype=np.float64)
+        _codes.decode(encoded, np.arange(65536, dtype=np.float64), values)
+        np.testing.assert_equal(values, [[0, 513, 65535]])
+        result["compiled_decoder"] = decoder_path
 
         extension_path = str(RadarGridC.__file__)
         if not any(extension_path.endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES):

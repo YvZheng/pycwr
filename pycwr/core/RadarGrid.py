@@ -1,3 +1,5 @@
+from functools import wraps
+
 import numpy as np
 
 from .transforms import (
@@ -126,7 +128,15 @@ def _interp_sweep_sample(azimuth, ranges, values, target_az, target_range, fillv
     )
 
 
-antenna_to_cartesian = antenna_to_cartesian_cwr
+@wraps(antenna_to_cartesian_cwr)
+def antenna_to_cartesian(*args, **kwargs):
+    # The C backend uses singular angles. Keep the original plural names too.
+    for name in ("azimuth", "elevation"):
+        if name in kwargs and name + "s" not in kwargs:
+            kwargs[name + "s"] = kwargs.pop(name)
+    return antenna_to_cartesian_cwr(*args, **kwargs)
+
+
 xye_to_antenna = cartesian_xy_elevation_to_range_z
 cartesian_to_antenna = cartesian_xyz_to_antenna
 xy_to_azimuth = _azimuth

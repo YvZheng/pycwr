@@ -5,19 +5,38 @@ between elevation angles and low-elevation Doppler and reflectivity scans
 may be collected separately.
 """
 import json
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import xarray as xr
 import pyproj
+from .._parallel import worker_count
 from ..configure.default_config import DEFAULT_METADATA, CINRAD_field_mapping
 from ..core.RadarProduct import PRODUCT_REFERENCE_NOTES, derive_et, derive_vil
 from ..core.transforms import  antenna_to_cartesian_cwr, cartesian_to_geographic_aeqd,\
     antenna_vectors_to_cartesian_cwr, antenna_vectors_to_cartesian_rhi, cartesian_to_antenna_cwr,\
     antenna_vectors_to_cartesian_vcs, geographic_to_cartesian_aeqd, resolve_effective_earth_radius
-from .interop import _field_selection, build_xradar_sweep_datasets, export_pyart_radar, export_xradar_tree
-try:
-    from .RadarGridC import get_CR_xy, get_CAPPI_xy, get_CAPPI_3d, get_mosaic_CAPPI_3d
-except ImportError:
-    from .RadarGrid import get_CR_xy, get_CAPPI_xy, get_CAPPI_3d, get_mosaic_CAPPI_3d
+from .interop import _encode_datetime, _field_selection, build_xradar_sweep_datasets, export_pyart_radar, export_xradar_tree
+from .RadarGridC import get_CR_xy, get_CAPPI_xy, get_CAPPI_3d, get_mosaic_CAPPI_3d
+
+
+def _sweep_coordinates(args):
+    ranges, azimuth, elevation, height, longitude, latitude, radius = args
+    x, y, z = antenna_vectors_to_cartesian_cwr(
+        ranges, azimuth, elevation, height, effective_earth_radius=radius
+    )
+    lon, lat = cartesian_to_geographic_aeqd(x, y, longitude, latitude)
+    return x, y, z, lon, lat
+
+
+def _volume_coordinates(sweeps):
+    """Build independent gate arrays in acquisition order before returning PRD."""
+    cells = sum(len(ranges) * len(azimuth) for ranges, azimuth, *_ in sweeps)
+    workers = min(len(sweeps), worker_count()) if cells >= 250_000 else 1
+    if workers <= 1:
+        return map(_sweep_coordinates, sweeps)
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(_sweep_coordinates, sweeps))
+
 
 class PRD(object):
     """
@@ -75,6 +94,12 @@ class PRD(object):
     extended_fields : dict
         Optional sidecar storage for native-range fields that are longer than
         the aligned sweep range kept in ``fields``.
+    gate_flags : dict, optional
+        Sparse packed masks for special CINRAD gate codes. Use get_gate_mask
+        to access them on the requested grid.
+    spot_blank : array, optional
+        WSR-98D radial blanking indicators aligned with time. Observations
+        within these rays retain their original values and gate codes.
     nrays : int
         Number of rays in the volume.
     nsweeps : int
@@ -99,10 +124,16 @@ class PRD(object):
                  longitude, altitude, sweep_start_ray_index, sweep_end_ray_index,
                  fixed_angle, bins_per_sweep, nyquist_velocity, frequency, unambiguous_range,
                  nrays, nsweeps, sitename, pyart_radar=None, effective_earth_radius=None,
-                 extended_fields=None, metadata=None):
+                 extended_fields=None, metadata=None, gate_flags=None, spot_blank=None):
         super(PRD, self).__init__()
         self.effective_earth_radius = resolve_effective_earth_radius(effective_earth_radius)
-        self.extended_fields = extended_fields or {}
+        # The raw bridge may build multiple volumes. Own the mutable
+        # indexes so sorting or QC in one PRD cannot corrupt another.
+        self.extended_fields = {key: dict(sweeps) for key, sweeps in (extended_fields or {}).items()}
+        self.gate_flags = {
+            code: {key: {i: dict(modes) for i, modes in sweeps.items()} for key, sweeps in fields_by_name.items()}
+            for code, fields_by_name in (gate_flags or {}).items()
+        }
         scan_type_value = str(np.asarray(scan_type).item()) if np.asarray(scan_type).shape == () else str(scan_type)
         if scan_type_value == "ppi":
             sweep_mode = np.full(nsweeps, "azimuth_surveillance", dtype=object)
@@ -115,7 +146,10 @@ class PRD(object):
         sweep_group_name = np.array(["sweep_%d" % i for i in np.arange(nsweeps, dtype=int)], dtype=object)
         time_values = np.asarray(time)
         if np.issubdtype(time_values.dtype, np.datetime64):
-            ray_times_increase = "true" if np.all(np.diff(time_values.astype("datetime64[ns]").astype(np.int64)) >= 0) else "false"
+            time_ns = time_values.astype("datetime64[ns]", copy=False)
+            ray_times_increase = "true" if np.all(np.diff(time_ns.astype(np.int64)) >= 0) else "false"
+            if np.array_equal(time_ns.astype(time_values.dtype, copy=False), time_values):
+                time = time_ns
         else:
             ray_times_increase = "true"
         metadata_defaults = {
@@ -141,43 +175,50 @@ class PRD(object):
         }
         if metadata is not None:
             metadata_defaults.update(metadata)
+        for key in ("sab_cuts", "wsr98d_cuts"):
+            if key in metadata_defaults:
+                metadata_defaults[key] = tuple(dict(cut) for cut in metadata_defaults[key])
         self.metadata = metadata_defaults
-        keys = fields.keys()
+        # Bulk readers supply already aligned 2-D arrays per sweep. The
+        # public constructor still accepts the historical padded matrices.
+        per_sweep = isinstance(fields, list)
+        field_attrs = {}
+        for name in (fields[0] if per_sweep else fields):
+            mapped = CINRAD_field_mapping.get(name, name)
+            field_attrs[name] = DEFAULT_METADATA.get(mapped, {
+                "units": "unknown", "standard_name": mapped, "long_name": mapped,
+                "coordinates": "elevation azimuth range",
+            })
         self.fields = []
-        for idx, (istart, iend) in enumerate(zip(sweep_start_ray_index, sweep_end_ray_index)):
-            x, y, z = antenna_vectors_to_cartesian_cwr(range[:bins_per_sweep[idx]], azimuth[istart:iend+1],\
-                                                   elevation[istart:iend+1], altitude,
-                                                   effective_earth_radius=self.effective_earth_radius)
-            lon, lat = cartesian_to_geographic_aeqd(x, y, longitude, latitude)
-            moments = {
-                key: (("time", "range"), fields[key][istart:iend+1, :bins_per_sweep[idx]])
-                for key in keys
-            }
-            isweep_data = xr.Dataset(data_vars=moments, coords={'azimuth': (['time', ], azimuth[istart:iend+1]),
-                                            'elevation': (['time',], elevation[istart:iend+1]),
-                                             'x':(['time','range'], x),
-                                             'y':(['time', 'range'], y),
-                                             'z':(['time', 'range'], z),
-                                             'lat':(['time','range'], lat),
-                                             'lon':(['time','range'], lon),
-                                            'range': range[:bins_per_sweep[idx]], 'time': time[istart:iend+1]})
-            isweep_data.azimuth.attrs = DEFAULT_METADATA['azimuth']
-            isweep_data.elevation.attrs = DEFAULT_METADATA['elevation']
-            isweep_data.range.attrs = DEFAULT_METADATA['range']
-            isweep_data.time.attrs = DEFAULT_METADATA['time']
-            isweep_data.x.attrs = DEFAULT_METADATA['x']
-            isweep_data.y.attrs = DEFAULT_METADATA['y']
-            isweep_data.z.attrs = DEFAULT_METADATA['z']
-            isweep_data.lon.attrs = DEFAULT_METADATA['lon']
-            isweep_data.lat.attrs = DEFAULT_METADATA['lat']
-            for ikey in keys:
-                mapped_name = CINRAD_field_mapping.get(ikey, ikey)
-                isweep_data[ikey].attrs = DEFAULT_METADATA.get(mapped_name, {
-                    'units': 'unknown',
-                    'standard_name': mapped_name,
-                    'long_name': mapped_name,
-                    'coordinates': 'elevation azimuth range'})
-            self.fields.append(isweep_data)
+        sections = [(slice(start, stop + 1), bins_per_sweep[idx])
+                    for idx, (start, stop) in enumerate(zip(sweep_start_ray_index, sweep_end_ray_index))]
+        # Readers may supply one distance vector per sweep. Other PRD callers
+        # continue to pass a single vector shared across the volume.
+        by_sweep = isinstance(range, tuple) and len(range) and np.ndim(range[0]) == 1
+        vectors = [((range[idx] if by_sweep else range)[:bins], azimuth[section], elevation[section],
+                    altitude, longitude, latitude, self.effective_earth_radius)
+                   for idx, (section, bins) in enumerate(sections)]
+        dims = ("time", "range")
+        for idx, ((section, bins), coords) in enumerate(zip(sections, _volume_coordinates(vectors))):
+            x, y, z, lon, lat = coords
+            if per_sweep:
+                values = fields[idx]
+            else:
+                values = {name: field[section, :bins] for name, field in fields.items()}
+            moments = {name: (dims, field, field_attrs[name]) for name, field in values.items()}
+            self.fields.append(xr.Dataset(data_vars=moments, coords={
+                **({"spot_blank": ("time", spot_blank[section])} if spot_blank is not None else {}),
+                "azimuth": ("time", azimuth[section], DEFAULT_METADATA["azimuth"]),
+                "elevation": ("time", elevation[section], DEFAULT_METADATA["elevation"]),
+                "x": (dims, x, DEFAULT_METADATA["x"]),
+                "y": (dims, y, DEFAULT_METADATA["y"]),
+                "z": (dims, z, DEFAULT_METADATA["z"]),
+                "lat": (dims, lat, DEFAULT_METADATA["lat"]),
+                "lon": (dims, lon, DEFAULT_METADATA["lon"]),
+                "range": ("range", vectors[idx][0], DEFAULT_METADATA["range"]),
+                "time": ("time", time[section], DEFAULT_METADATA["time"]),
+            }))
+            _encode_datetime(self.fields[-1].variables["time"])
         self.scan_info = xr.Dataset(data_vars={"latitude":latitude,"longitude":longitude,
                         "altitude":altitude,"scan_type":scan_type,  "frequency":frequency,
                         "start_time":time[0], "end_time":time[-1],
@@ -208,8 +249,10 @@ class PRD(object):
         self.scan_info['unambiguous_range'].attrs = DEFAULT_METADATA['unambiguous_range']
         self.scan_info['rays_per_sweep'].attrs = DEFAULT_METADATA['rays_per_sweep']
         self.scan_info['fixed_angle'].attrs = DEFAULT_METADATA['fixed_angle']
-        self.scan_info['start_time'].attrs = DEFAULT_METADATA['start_time']
-        self.scan_info['end_time'].attrs = DEFAULT_METADATA['end_time']
+        for name in ("start_time", "end_time"):
+            variable = self.scan_info.variables[name]
+            variable.attrs = DEFAULT_METADATA[name].copy()
+            _encode_datetime(variable)
         self.scan_info['beam_width'].attrs = DEFAULT_METADATA['beam_width']
         self.scan_info['sweep_mode'].attrs = {'long_name': 'sweep mode'}
         self.scan_info['follow_mode'].attrs = {'long_name': 'follow mode'}
@@ -228,7 +271,9 @@ class PRD(object):
         self._sorted_sweep_cache = {}
         self._summary_cache = None
         self._site_projection = None
-        self.get_vol_data()
+        self.vol = None
+        if self.fields and "dBZ" in self.fields[0]:
+            self.get_vol_data()
         self.product = xr.Dataset()
         self.PyartRadar = pyart_radar
 
@@ -318,6 +363,12 @@ class PRD(object):
     def ToPyartRadar(self, **kwargs):
         """Backward-compatible alias for ``to_pyart_radar``."""
         return self.to_pyart_radar(**kwargs)
+
+    def to_sab(self, filename, **kwargs):
+        """Write an SA/SB or CB base-data volume, optionally compressed."""
+        from ..io import write_sab
+
+        return write_sab(self, filename, **kwargs)
 
     def to_wsr98d(self, filename, **kwargs):
         """Write the current PRD volume to WSR-98D base-data format."""
@@ -482,9 +533,18 @@ class PRD(object):
         self._xradar_cache[cache_key] = tree
         return tree
 
+    def _sweep_index(self, sweep):
+        """Match list indexing when accessing sweep-indexed caches and sidecars."""
+        sweep = int(sweep)
+        if sweep < 0:
+            sweep += len(self.fields)
+            if sweep < 0:
+                raise IndexError("sweep index out of range")
+        return sweep
+
     def has_extended_field(self, sweep, field_name):
         """Return whether a sweep exposes native-range sidecar data for a field."""
-        return int(sweep) in self.extended_fields.get(field_name, {})
+        return self._sweep_index(sweep) in self.extended_fields.get(field_name, {})
 
     def available_fields(self, sweep=None, range_mode=None):
         """Return the available field names for one sweep or the full volume."""
@@ -498,7 +558,7 @@ class PRD(object):
                         seen.add(name)
                         names.append(name)
             return names
-        sweep = int(sweep)
+        sweep = self._sweep_index(sweep)
         names = list(self.fields[sweep].data_vars)
         if range_mode == "native":
             for field_name, sweep_map in self.extended_fields.items():
@@ -564,6 +624,9 @@ class PRD(object):
         return float(np.asarray(self.scan_info["altitude"].values))
 
     def _get_local_projection(self):
+        from ..io.util import _require_site_coordinates
+
+        _require_site_coordinates(self)
         if self._site_projection is None:
             self._site_projection = pyproj.Proj(
                 {"proj": "aeqd", "lon_0": self._site_longitude(), "lat_0": self._site_latitude()}
@@ -583,7 +646,7 @@ class PRD(object):
         This helper exposes the longer native reflectivity range without
         changing those existing arrays.
         """
-        sweep = int(sweep)
+        sweep = self._sweep_index(sweep)
         sweep_dataset = self.fields[sweep]
         if field_name not in sweep_dataset:
             raise KeyError(field_name)
@@ -608,11 +671,24 @@ class PRD(object):
             effective_earth_radius=self.effective_earth_radius,
         )
         lon, lat = cartesian_to_geographic_aeqd(x, y, radar_lon, radar_lat)
+        # Match the sweep time precision before constructing the native view.
+        # Older xarray otherwise emits a conversion warning on every export.
+        times = np.asarray(native_field["time"])
+        if "time" in sweep_dataset.coords and np.issubdtype(times.dtype, np.datetime64):
+            current = sweep_dataset.time.values
+            if np.array_equal(times, current):
+                times = current
+            elif times.dtype != current.dtype and np.issubdtype(current.dtype, np.datetime64):
+                # ordered_az changed row order. Cast precision without
+                # replacing the original timestamps or allowing overflow.
+                converted = times.astype(current.dtype)
+                if np.array_equal(converted.astype(times.dtype), times):
+                    times = converted
         data = xr.DataArray(
             native_field["data"],
             dims=("time", "range"),
             coords={
-                "time": native_field["time"],
+                "time": times,
                 "azimuth": ("time", native_field["azimuth"]),
                 "elevation": ("time", native_field["elevation"]),
                 "x": (("time", "range"), x),
@@ -627,7 +703,7 @@ class PRD(object):
         )
         if "time" in sweep_dataset[field_name].dims:
             current_time = np.asarray(sweep_dataset["time"].values)
-            if np.array_equal(current_time, native_field["time"]):
+            if np.array_equal(current_time, data.time.values):
                 self._native_field_cache[cache_key] = data
                 return data
             data = data.sel(time=current_time)
@@ -635,16 +711,20 @@ class PRD(object):
             return data
         if "azimuth" in sweep_dataset[field_name].dims:
             current_azimuth = np.asarray(sweep_dataset["azimuth"].values)
-            data = data.swap_dims({"time": "azimuth"}).sel(azimuth=current_azimuth)
-            self._native_field_cache[cache_key] = data
-            return data
+            # Distinct rays can share an azimuth. Use the same stable order
+            # as ordered_az, avoiding label selection on a non-unique index.
+            ordered = self._sort_field_by_azimuth(data)
+            if np.array_equal(ordered.azimuth.values, current_azimuth):
+                data = ordered
+            else:
+                data = data.swap_dims({"time": "azimuth"}).sel(azimuth=current_azimuth)
         self._native_field_cache[cache_key] = data
         return data
 
     def get_sweep_field(self, sweep, field_name, range_mode=None, sort_by_azimuth=False):
         """Return a sweep field in aligned or native-range mode."""
         range_mode = self._resolve_field_range_mode(field_name, range_mode=range_mode)
-        sweep = int(sweep)
+        sweep = self._sweep_index(sweep)
         cache_key = (sweep, field_name, range_mode, bool(sort_by_azimuth))
         cached = self._sweep_field_cache.get(cache_key)
         if cached is not None:
@@ -659,6 +739,49 @@ class PRD(object):
             return field
         self._sweep_field_cache[cache_key] = field
         return field
+
+    @property
+    def range_folded(self):
+        """Packed range folding flags by field and sweep."""
+        return getattr(self, "gate_flags", {}).get(1, {})
+
+    @property
+    def below_threshold(self):
+        """Packed low-signal flags by field and sweep."""
+        return getattr(self, "gate_flags", {}).get(0, {})
+
+    def get_range_folded(self, sweep, field_name, range_mode=None, sort_by_azimuth=False):
+        """Return a boolean mask of gates marked as range folded."""
+        return self.get_gate_mask(sweep, field_name, 1, range_mode, sort_by_azimuth)
+
+    def get_below_threshold(self, sweep, field_name, range_mode=None, sort_by_azimuth=False):
+        """Return a boolean mask of gates marked below the signal threshold."""
+        return self.get_gate_mask(sweep, field_name, 0, range_mode, sort_by_azimuth)
+
+    def get_gate_mask(self, sweep, field_name, code, range_mode=None, sort_by_azimuth=False):
+        """Return a boolean source flag mask on the get_sweep_field grid.
+
+        Code 0 denotes low signal and 1 denotes range folding. WSR-98D also
+        retains 2 (not scanned) and 4 (reserved). General missing data and
+        padding have no flag. Fields without the requested flag return all
+        False. Physical values at flagged gates are NaN.
+        """
+        if code not in (0, 1, 2, 4):
+            raise ValueError("gate code must be 0, 1, 2 or 4")
+        sweep = self._sweep_index(sweep)
+        mode = self._resolve_field_range_mode(field_name, range_mode)
+        native = self.extended_fields.get(field_name, {}).get(sweep) if mode == "native" else None
+        shape = native["data"].shape if native is not None else self.fields[sweep][field_name].shape
+        masks = getattr(self, "gate_flags", {}).get(code, {}).get(field_name, {}).get(sweep)
+        if not masks:
+            return np.zeros(shape, dtype=bool)
+        bits = masks.get(mode, masks.get("native"))
+        if bits is None:
+            return np.zeros(shape, dtype=bool)
+        if sort_by_azimuth:
+            order = np.argsort(self.fields[sweep].azimuth.values, kind="stable")
+            bits = bits[order]
+        return np.unpackbits(bits, axis=1, count=shape[1]).view(bool)
 
     @staticmethod
     def _product_name(base_name, range_mode):
@@ -678,7 +801,7 @@ class PRD(object):
     def _extract_sweep_volume(self, sweep, field_name, range_mode=None, max_range_km=None):
         """Return sweep azimuth/range/value arrays for Cartesian gridding."""
         range_mode = self._resolve_field_range_mode(field_name, range_mode=range_mode)
-        sweep = int(sweep)
+        sweep = self._sweep_index(sweep)
         sweep_dataset = self.fields[sweep]
         if field_name not in sweep_dataset:
             raise KeyError(field_name)
@@ -689,43 +812,42 @@ class PRD(object):
                 azimuth = np.asarray(native_field["azimuth"], dtype=np.float64)
                 ranges = np.asarray(native_field["range"], dtype=np.float64)
                 values = np.asarray(native_field["data"], dtype=np.float64)
-                sort_index = np.argsort(azimuth)
+                sort_index = np.argsort(azimuth, kind="stable")
                 azimuth = azimuth[sort_index]
                 values = values[sort_index, :]
                 ranges, values = self._clip_range_window(ranges, values, max_range_km)
                 return azimuth, ranges, values
-            if field_name == "Zc" and "Zc" in sweep_dataset:
-                native_ref = self.extended_fields.get("dBZ", {}).get(sweep)
-                if native_ref is not None:
-                    azimuth = np.asarray(native_ref["azimuth"], dtype=np.float64)
-                    ranges = np.asarray(native_ref["range"], dtype=np.float64)
-                    values = np.asarray(native_ref["data"], dtype=np.float64)
-                    sort_index = np.argsort(azimuth)
-                    azimuth = azimuth[sort_index]
-                    values = values[sort_index, :]
-                    corrected = np.asarray(sweep_dataset["Zc"].values, dtype=np.float64)[sort_index, :]
-                    copy_len = min(corrected.shape[1], values.shape[1])
-                    values[:, :copy_len] = np.where(
-                        np.isfinite(corrected[:, :copy_len]),
-                        corrected[:, :copy_len],
-                        values[:, :copy_len],
-                    )
-                    ranges, values = self._clip_range_window(ranges, values, max_range_km)
-                    return azimuth, ranges, values
 
+        # A derived field such as Zc may only exist on the aligned grid.
+        # Its own coordinates and missing gates must survive gridding intact.
         azimuth = np.asarray(sweep_dataset["azimuth"].values, dtype=np.float64)
         values = np.asarray(sweep_dataset[field_name].values, dtype=np.float64)
         if values.ndim != 2:
             raise ValueError("Sweep field %s must be 2-D for Cartesian gridding." % field_name)
-        sort_index = np.argsort(azimuth)
+        sort_index = np.argsort(azimuth, kind="stable")
         azimuth = azimuth[sort_index]
         values = values[sort_index, :]
         ranges = np.asarray(sweep_dataset["range"].values, dtype=np.float64)
         ranges, values = self._clip_range_window(ranges, values, max_range_km)
         return azimuth, ranges, values
 
-    def _invalidate_cached_views(self):
-        """Clear cached derived views after the underlying sweep datasets change."""
+    def _invalidate_cached_views(self, *, sweep=None, replaced_fields=()):
+        """Discard overwritten native observations and views of previous data."""
+        if sweep is not None:
+            sweep = self._sweep_index(sweep)
+            for name in replaced_fields:
+                cuts = self.metadata.get("wsr98d_cuts", ())
+                if sweep < len(cuts):
+                    for suffix in ("CountByRay", "Encoding", "EncodingByRay"):
+                        cuts[sweep].pop(name + suffix, None)
+                cuts = self.metadata.get("sab_cuts", ())
+                if name == "dBZ" and sweep < len(cuts):
+                    cuts[sweep].pop("GatesNumberOfReflectivityByRay", None)
+                for sidecar in (self.extended_fields, *getattr(self, "gate_flags", {}).values()):
+                    if name in sidecar:
+                        sidecar[name].pop(sweep, None)
+                        if not sidecar[name]:
+                            del sidecar[name]
         self._ordered_az_cache = None
         self._vol_cache.clear()
         self._pyart_cache.clear()
@@ -754,7 +876,7 @@ class PRD(object):
 
     def _get_sorted_sweep_dataset(self, sweep):
         """Return a cached azimuth-sorted sweep dataset."""
-        sweep = int(sweep)
+        sweep = self._sweep_index(sweep)
         cached = self._sorted_sweep_cache.get(sweep)
         if cached is not None:
             return cached
@@ -773,20 +895,45 @@ class PRD(object):
         return [self._get_sorted_sweep_dataset(isweep) for isweep in self.scan_info.sweep.values]
 
     def ordered_az(self, inplace=False):
-        """
-        Return or apply a view where azimuth is the sweep dimension.
-        """
+        """Sort by azimuth, returning an aligned view unless sorting in place."""
+        if not inplace and self._ordered_az_cache is not None:
+            return self._ordered_az_cache
         sorted_fields = self._build_azimuth_sorted_fields()
+        # Masks and per-ray metadata must follow the same stable permutation.
+        # A detached view needs only the aligned bitmap, never the native grid.
+        metadata = self.metadata if inplace else self.metadata.copy()
+        cut_key = "sab_cuts" if metadata.get("sab_cuts") else "wsr98d_cuts"
+        cuts = metadata.get(cut_key, ())
+        if cuts and not inplace:
+            cuts = metadata[cut_key] = [cut.copy() for cut in cuts]
+        flags = getattr(self, "gate_flags", {})
+        aligned = {}
+        for i, dataset in enumerate(self.fields):
+            masks = [(code, name, by_sweep[i]) for code, fields in flags.items()
+                     for name, by_sweep in fields.items() if i in by_sweep]
+            cut = cuts[i] if i < len(cuts) else {}
+            per_ray = [name for name in cut if name.endswith("ByRay")]
+            if not masks and not per_ray:
+                continue
+            order = np.argsort(dataset.azimuth.values, kind="stable")
+            for code, name, mask in masks:
+                if inplace:
+                    for mode, bits in mask.items():
+                        mask[mode] = bits[order]
+                else:
+                    bits = mask.get("aligned", mask.get("native"))
+                    if bits is not None:
+                        aligned.setdefault(code, {}).setdefault(name, {})[i] = {"aligned": bits[order]}
+            for name in per_ray:
+                cut[name] = tuple(cut[name][j] for j in order)
         if inplace:
             self.fields = sorted_fields
             self._invalidate_cached_views()
             return None
-        if self._ordered_az_cache is None:
-            self._ordered_az_cache = AzimuthSortedPRD(
-                scan_info=self.scan_info,
-                fields=sorted_fields,
-                effective_earth_radius=self.effective_earth_radius,
-            )
+        self._ordered_az_cache = AzimuthSortedPRD(
+            scan_info=self.scan_info, fields=sorted_fields, effective_earth_radius=self.effective_earth_radius,
+            metadata=metadata, gate_flags=aligned,
+        )
         return self._ordered_az_cache
 
     def _resolve_section_sample_spacing(self, field_name, range_mode, sample_spacing):
@@ -823,16 +970,6 @@ class PRD(object):
         return x_line, y_line, distance
 
     @staticmethod
-    def _deduplicate_sorted_azimuth(azimuth, values):
-        """Drop duplicate azimuth rows after sorting to keep interpolation stable."""
-        if azimuth.size == 0:
-            return azimuth, values
-        unique_azimuth, unique_index = np.unique(azimuth, return_index=True)
-        if unique_azimuth.size == azimuth.size:
-            return azimuth, values
-        return unique_azimuth, values[unique_index, :]
-
-    @staticmethod
     def _pad_section_rows(rows, fill_value=np.nan):
         """Pad a list of 1-D rows to a common distance length."""
         row_arrays = [np.asarray(row, dtype=np.float64).reshape(-1) for row in rows]
@@ -845,51 +982,87 @@ class PRD(object):
     @classmethod
     def _interpolate_ppi_strip_arrays(cls, azimuth, ranges, values, target_azimuth, target_range):
         """Linearly interpolate a sweep from NumPy azimuth/range/value arrays."""
+        return cls._sample_ppi_strip(azimuth, ranges, values, target_azimuth, target_range)[0]
+
+    @classmethod
+    def _sample_ppi_strip(cls, azimuth, ranges, values, target_azimuth, target_range,
+                          *, nearest=False, masks=None):
+        """Sample a PPI strip without sorting or duplicating the full field."""
         azimuth = np.asarray(azimuth, dtype=np.float64)
         ranges = np.asarray(ranges, dtype=np.float64)
-        values = np.asarray(values, dtype=np.float64)
+        values = np.asarray(values)
         target_azimuth = np.mod(np.asarray(target_azimuth, dtype=np.float64), 360.0)
         target_range = np.asarray(target_range, dtype=np.float64)
-
+        target_azimuth, target_range = np.broadcast_arrays(target_azimuth, target_range)
         out = np.full(target_range.shape, np.nan, dtype=np.float64)
-        if values.ndim != 2 or azimuth.size < 2 or ranges.size < 2:
-            return out
-
-        azimuth, values = cls._deduplicate_sorted_azimuth(azimuth, values)
-        if azimuth.size < 2:
-            return out
-
-        azimuth = np.mod(azimuth, 360.0)
-        azimuth_ext = np.concatenate(([azimuth[-1] - 360.0], azimuth, [azimuth[0] + 360.0]))
-        value_ext = np.concatenate((values[-1:, :], values, values[:1, :]), axis=0)
-
+        if values.ndim != 2 or not azimuth.size or not ranges.size:
+            return out, None
         valid = np.isfinite(target_azimuth) & np.isfinite(target_range)
-        valid &= target_range >= ranges[0]
-        valid &= target_range <= ranges[-1]
-        if not np.any(valid):
-            return out
+        valid &= (target_range >= ranges[0]) & (target_range <= ranges[-1])
+        if not valid.any():
+            return out, None
 
-        az_hi = np.searchsorted(azimuth_ext, target_azimuth, side="right")
-        az_hi = np.clip(az_hi, 1, azimuth_ext.size - 1)
-        az_lo = az_hi - 1
+        # Keep the first observation for duplicate angles. Sorting just ray
+        # indices also preserves the association with the source bitmaps.
+        if np.any((azimuth < 0) | (azimuth >= 360)):
+            order = np.argsort(azimuth, kind="stable")
+            azimuth, index = np.unique(azimuth[order] % 360.0, return_index=True)
+            order = order[index]
+        else:
+            azimuth, order = np.unique(azimuth, return_index=True)
+        az_hi = np.searchsorted(azimuth, target_azimuth, side="right")
+        azimuth_ext = np.concatenate(([azimuth[-1] - 360.0], azimuth, [azimuth[0] + 360.0]))
+        az_0, az_1 = azimuth_ext[az_hi], azimuth_ext[az_hi + 1]
+        left, right = order[az_hi - 1], order[az_hi % order.size]
+        end = np.searchsorted(ranges, target_range, side="right")
+        high = np.minimum(np.maximum(end, 1), ranges.size - 1)
+        low = np.maximum(high - 1, 0)
+        r_0, r_1 = ranges[low], ranges[high]
 
-        range_hi = np.searchsorted(ranges, target_range, side="right")
-        range_hi = np.clip(range_hi, 1, ranges.size - 1)
-        range_lo = range_hi - 1
+        if not nearest:
+            # Exact observations, including missing gates, take precedence
+            # over the interpolation fallback to neighbouring gates.
+            exact = valid & (target_azimuth == az_0) & (target_range == ranges[end - 1])
+            out[exact] = values[left[exact], end[exact] - 1]
+            if azimuth.size > 1 and ranges.size > 1 and np.any(valid & ~exact):
+                cls._linear_ppi_values(out, valid & ~exact, values, left, right, low, high,
+                                       az_0, az_1, r_0, r_1, target_azimuth, target_range)
+            if not masks or not np.isnan(out).any():
+                return out, None
 
-        az_0 = azimuth_ext[az_lo]
-        az_1 = azimuth_ext[az_hi]
-        r_0 = ranges[range_lo]
-        r_1 = ranges[range_hi]
-        span_valid = (az_1 > az_0) & (r_1 > r_0)
-        valid &= span_valid
-        if not np.any(valid):
-            return out
+        # Do not infer a class or status across gaps wider than 1.5 typical
+        # beam spacings. Omit the largest gap for partial-sector scans.
+        gaps = np.diff(azimuth_ext[1:])
+        step = np.median(np.delete(gaps, gaps.argmax())) if gaps.size > 1 else 0.0
+        if nearest:
+            # Ties prefer the preceding ray and the shorter range.
+            before, after = target_azimuth - az_0, az_1 - target_azimuth
+            valid &= np.minimum(before, after) <= 0.75 * step
+            left = right = np.where(before <= after, left, right)
+            low = high = np.where(target_range - r_0 <= r_1 - target_range, low, high)
+            if ranges.size > 1:
+                valid &= np.abs(target_range - ranges[low]) <= 0.75 * np.median(np.diff(ranges))
+            out[valid] = values[left[valid], low[valid]]
+        else:
+            # Exact ray or range matches have no contribution from the
+            # opposite corners. Mixed flags stay ordinary missing data.
+            right = np.where(target_azimuth == az_0, left, right)
+            high = np.where(target_range == r_0, low, high)
+            low = np.where(target_range == r_1, high, low)
+            valid &= (left == right) | (az_1 - az_0 <= 1.5 * step)
+        if not masks:
+            return out, None
+        return out, cls._section_codes(masks, out, valid, left, right, low, high)
 
-        mat_00 = value_ext[az_lo, range_lo]
-        mat_01 = value_ext[az_lo, range_hi]
-        mat_10 = value_ext[az_hi, range_lo]
-        mat_11 = value_ext[az_hi, range_hi]
+    @staticmethod
+    def _linear_ppi_values(out, valid, values, left, right, low, high,
+                           az_0, az_1, r_0, r_1, target_azimuth, target_range):
+        """Interpolate non-node samples with the established missing-neighbour fallback."""
+        valid &= (az_1 > az_0) & (r_1 > r_0)
+        mat_00 = np.asarray(values[left, low], dtype=np.float64)
+        mat_01 = np.asarray(values[left, high], dtype=np.float64)
+        mat_10 = np.asarray(values[right, low], dtype=np.float64)
+        mat_11 = np.asarray(values[right, high], dtype=np.float64)
 
         with np.errstate(invalid="ignore", divide="ignore"):
             all_four = valid & np.isfinite(mat_00) & np.isfinite(mat_01) & np.isfinite(mat_10) & np.isfinite(mat_11)
@@ -923,7 +1096,6 @@ class PRD(object):
                 mat_01[az_high] * (az_1[az_high] - target_azimuth[az_high])
                 + mat_11[az_high] * (target_azimuth[az_high] - az_0[az_high])
             ) / (az_1[az_high] - az_0[az_high])
-        return out
 
     @classmethod
     def _interpolate_ppi_strip(cls, field, target_azimuth, target_range):
@@ -935,6 +1107,67 @@ class PRD(object):
             target_azimuth,
             target_range,
         )
+
+    def _section_interpolation(self, field_name, interpolation="linear"):
+        """Use nearest neighbours for classes, bit fields and logical masks."""
+        field = self.fields[0][field_name]
+        name = field_name.upper()
+        categorical = (
+            name in ("HCL", "HYDRO_CLASS", "FLAG", "CF") or name.endswith("_MASK")
+            or "flag_values" in field.attrs or "flag_masks" in field.attrs or field.dtype.kind == "b"
+        )
+        if categorical and interpolation in ("linear", "nearest"):
+            return "nearest"
+        if interpolation != "linear":
+            raise ValueError("Only linear interpolation is supported for continuous fields.")
+        return "linear"
+
+    def _section_masks(self, sweep, field_name, range_mode):
+        """Return packed flags on the grid used for the section."""
+        result = {}
+        for code, fields in getattr(self, "gate_flags", {}).items():
+            modes = fields.get(field_name, {}).get(sweep)
+            if modes:
+                bits = modes.get(range_mode, modes.get("native"))
+                if bits is not None:
+                    result[code] = bits
+        return result
+
+    @staticmethod
+    def _section_codes(masks, row, valid, left, right, low, high):
+        """Decode only bits at contributing gates of missing section samples."""
+        idx = np.flatnonzero(valid & np.isnan(row))
+        if not idx.size:
+            return None
+        left, right = left[idx], right[idx]
+        low, high = low[idx], high[idx]
+        codes = None
+        # Collapse coincident corners, as on a constant-azimuth RHI.
+        rows = (left,) if np.array_equal(left, right) else (left, right)
+        cols = (low,) if np.array_equal(low, high) else (low, high)
+        offsets = [(gate // 8, (128 >> (gate % 8)).astype(np.uint8)) for gate in cols]
+        for code, bits in masks.items():
+            matches = np.ones(idx.size, dtype=bool)
+            for ray in rows:
+                for byte, bit in offsets:
+                    matches &= (bits[ray, byte] & bit) != 0
+            if matches.any():
+                if codes is None:
+                    codes = np.where(np.isfinite(row), 5, 3).astype(np.int8)
+                codes[idx[matches]] = code
+        return codes
+
+    def _section_grid(self, sweep, field_name, range_mode):
+        """Return source arrays in bitmap order without building a full native grid."""
+        if range_mode == "native":
+            native = self.extended_fields.get(field_name, {}).get(sweep)
+            if native is not None and "azimuth" not in self.fields[sweep].dims:
+                return native["azimuth"], native["range"], native["data"]
+            if native is not None:
+                field = self.get_native_sweep_field(sweep, field_name)
+                return field.azimuth.values, field.range.values, field.values
+        dataset = self.fields[sweep]
+        return dataset.azimuth.values, dataset.range.values, dataset[field_name].values
 
     def _build_section_dataset(
         self,
@@ -954,6 +1187,7 @@ class PRD(object):
         range_mode,
         interpolation,
         extra_attrs=None,
+        gate_codes=None,
     ):
         """Create a standardized xarray dataset for section extraction."""
         distance = np.asarray(distance, dtype=np.float64).reshape(-1)
@@ -973,6 +1207,16 @@ class PRD(object):
             raise ValueError("distance coordinate must match the section distance dimension.")
         distance_ground = np.hypot(x_coords, y_coords)
 
+        coords = {"sweep": np.arange(field_values.shape[0], dtype=np.int32), "distance": distance}
+        if gate_codes:
+            codes = np.where(np.isfinite(field_values), 5, 3).astype(np.int8)
+            for sweep, row in gate_codes.items():
+                codes[source_sweep == sweep, :row.shape[-1]] = row
+            coords["gate_code"] = (("sweep", "distance"), codes, {
+                "long_name": "gate status in the extracted section",
+                "flag_values": np.arange(6, dtype=np.int8),
+                "flag_meanings": "below_threshold range_folded not_scanned missing reserved valid",
+            })
         section = xr.Dataset(
             data_vars={
                 field_name: (("sweep", "distance"), field_values),
@@ -987,10 +1231,7 @@ class PRD(object):
                 "distance_ground": (("sweep", "distance"), distance_ground),
                 "source_sweep": (("sweep",), source_sweep),
             },
-            coords={
-                "sweep": np.arange(field_values.shape[0], dtype=np.int32),
-                "distance": distance,
-            },
+            coords=coords,
             attrs={
                 "field_name": field_name,
                 "section_type": section_type,
@@ -999,23 +1240,27 @@ class PRD(object):
                 "interpolation": interpolation,
             },
         )
+        if self.metadata.get("original_container"):
+            section.attrs["original_container"] = str(self.metadata["original_container"])
         if extra_attrs:
             section.attrs.update(extra_attrs)
-        section["distance"].attrs = {
+        variables = section.variables
+        variables["distance"].attrs = {
             "units": "meters",
             "standard_name": "distance_along_section",
             "long_name": "distance along the extracted section",
         }
-        section["distance_ground"].attrs = {
+        variables["distance_ground"].attrs = {
             "units": "meters",
             "standard_name": "ground_distance_from_radar",
             "long_name": "ground distance used on the vertical-section x axis",
         }
-        section["source_sweep"].attrs = {"long_name": "source sweep index in the original PRD volume"}
+        variables["source_sweep"].attrs = {"long_name": "source sweep index in the original PRD volume"}
         for coord_name in ("x", "y", "z", "lon", "lat", "azimuth", "range", "elevation"):
-            section[coord_name].attrs = dict(DEFAULT_METADATA[coord_name])
-        if self.fields and field_name in self.fields[0]:
-            section[field_name].attrs = dict(self.fields[0][field_name].attrs)
+            variables[coord_name].attrs = dict(DEFAULT_METADATA[coord_name])
+        source = int(source_sweep[0]) if interpolation == "native" else 0
+        if field_name in self.fields[source]:
+            variables[field_name].attrs = dict(self.fields[source][field_name].attrs)
         return section
 
     def extract_section(
@@ -1028,11 +1273,16 @@ class PRD(object):
         range_mode=None,
         sample_spacing=None,
     ):
-        """Extract a Cartesian vertical section for PPI scans using linear interpolation."""
+        """Extract a Cartesian section from PPI scans.
+
+        Continuous fields use linear interpolation. Classes and masks use
+        the nearest gate, preferring the preceding ray and shorter range on
+        ties. The optional gate_code coordinate identifies special gate states.
+        """
+        self._require_altitude()
         field_name = self.resolve_field_name(field_name, range_mode=range_mode)
         range_mode = self._resolve_field_range_mode(field_name, range_mode=range_mode)
-        if interpolation != "linear":
-            raise ValueError("Only linear interpolation is currently supported.")
+        interpolation = self._section_interpolation(field_name, interpolation)
         scan_type = str(np.asarray(self.scan_info.scan_type).item())
         if scan_type != "ppi":
             raise ValueError("extract_section is only supported for ppi scans.")
@@ -1049,6 +1299,7 @@ class PRD(object):
         lon_line, lat_line = cartesian_to_geographic_aeqd(x_line, y_line, radar_lon, radar_lat)
 
         field_rows = []
+        gate_codes = {}
         x_rows = []
         y_rows = []
         z_rows = []
@@ -1060,7 +1311,7 @@ class PRD(object):
         source_sweeps = []
         for sweep in np.asarray(self._fixed_angle_sort_index, dtype=np.int32):
             sweep_elevation = float(self.scan_info.fixed_angle.values[sweep])
-            sweep_azimuth, sweep_ranges_native, sweep_values = self._extract_sweep_volume(
+            sweep_azimuth, sweep_ranges_native, sweep_values = self._section_grid(
                 sweep,
                 field_name,
                 range_mode=range_mode,
@@ -1072,9 +1323,13 @@ class PRD(object):
                 radar_altitude,
                 effective_earth_radius=self.effective_earth_radius,
             )
-            field_rows.append(
-                self._interpolate_ppi_strip_arrays(sweep_azimuth, sweep_ranges_native, sweep_values, azimuth, ranges)
+            row, codes = self._sample_ppi_strip(
+                sweep_azimuth, sweep_ranges_native, sweep_values, azimuth, ranges,
+                nearest=interpolation == "nearest", masks=self._section_masks(sweep, field_name, range_mode),
             )
+            field_rows.append(row)
+            if codes is not None:
+                gate_codes[sweep] = codes
             x_rows.append(x_line)
             y_rows.append(y_line)
             z_rows.append(height)
@@ -1098,6 +1353,7 @@ class PRD(object):
             elevation=np.stack(elevation_rows, axis=0),
             source_sweep=np.asarray(source_sweeps, dtype=np.int32),
             section_type="section",
+            gate_codes=gate_codes,
             range_mode=range_mode,
             interpolation=interpolation,
             extra_attrs={
@@ -1143,8 +1399,10 @@ class PRD(object):
         radar_lon = self._site_longitude()
         radar_lat = self._site_latitude()
         target_azimuth = float(azimuth)
+        interpolation = self._section_interpolation(field_name)
 
         field_rows = []
+        gate_codes = {}
         x_rows = []
         y_rows = []
         z_rows = []
@@ -1153,10 +1411,9 @@ class PRD(object):
         az_rows = []
         range_rows = []
         elevation_rows = []
-        distance_rows = []
         source_sweeps = []
         for sweep in np.asarray(self._fixed_angle_sort_index, dtype=np.int32):
-            sweep_azimuth, sweep_ranges, sweep_values = self._extract_sweep_volume(
+            sweep_azimuth, sweep_ranges, sweep_values = self._section_grid(
                 sweep,
                 field_name,
                 range_mode=range_mode,
@@ -1164,9 +1421,13 @@ class PRD(object):
             sweep_elevation = float(self.scan_info.fixed_angle.values[sweep])
             azimuth_row = np.full(sweep_ranges.shape, target_azimuth, dtype=np.float64)
             elevation_row = np.full(sweep_ranges.shape, sweep_elevation, dtype=np.float64)
-            field_rows.append(
-                self._interpolate_ppi_strip_arrays(sweep_azimuth, sweep_ranges, sweep_values, azimuth_row, sweep_ranges)
+            row, codes = self._sample_ppi_strip(
+                sweep_azimuth, sweep_ranges, sweep_values, azimuth_row, sweep_ranges,
+                nearest=interpolation == "nearest", masks=self._section_masks(sweep, field_name, range_mode),
             )
+            field_rows.append(row)
+            if codes is not None:
+                gate_codes[sweep] = codes
             x_coords, y_coords, z_coords = antenna_to_cartesian_cwr(
                 sweep_ranges,
                 target_azimuth,
@@ -1183,12 +1444,11 @@ class PRD(object):
             az_rows.append(azimuth_row)
             range_rows.append(sweep_ranges)
             elevation_rows.append(elevation_row)
-            distance_rows.append(np.hypot(x_coords, y_coords))
             source_sweeps.append(sweep)
-        distance_axis = np.asarray(max(distance_rows, key=lambda row: row.size), dtype=np.float64)
-        section = self._build_section_dataset(
+        longest = int(np.argmax([row.size for row in x_rows]))
+        return self._build_section_dataset(
             field_name=field_name,
-            distance=distance_axis,
+            distance=np.hypot(x_rows[longest], y_rows[longest]),
             field_values=self._pad_section_rows(field_rows),
             x_coords=self._pad_section_rows(x_rows),
             y_coords=self._pad_section_rows(y_rows),
@@ -1200,23 +1460,53 @@ class PRD(object):
             elevation=self._pad_section_rows(elevation_rows),
             source_sweep=np.asarray(source_sweeps, dtype=np.int32),
             section_type="rhi",
+            gate_codes=gate_codes,
             range_mode=range_mode,
-            interpolation="linear",
-            extra_attrs={"target_azimuth": target_azimuth},
+            interpolation=interpolation,
+            extra_attrs={
+                "target_azimuth": target_azimuth,
+                "radar_altitude_m": float(radar_altitude),
+                "effective_earth_radius_m": float(self.effective_earth_radius),
+            },
         )
-        section["distance_ground"] = (("sweep", "distance"), self._pad_section_rows(distance_rows))
-        section["distance_ground"].attrs = {
-            "units": "meters",
-            "standard_name": "ground_distance_from_radar",
-            "long_name": "ground distance used on the vertical-section x axis",
-        }
-        return section
 
-    def _extract_native_rhi(self, field_name="dBZ", range_mode=None):
-        """Extract a native RHI section without forcing PPI-only logic."""
+    def _native_rhi_sweeps(self, azimuth):
+        """Select one observed RHI, allowing contiguous fragments of a beam scan."""
+        angles = np.asarray(self.scan_info.fixed_angle.values, dtype=np.float64)
+        first = 0
+        if azimuth is not None:
+            delta = np.abs((angles - float(azimuth) + 180.0) % 360.0 - 180.0)
+            if not np.isfinite(delta).any():
+                raise ValueError("A finite azimuth is required to select an RHI.")
+            first = int(np.nanargmin(delta))
+        selected = [first]
+        for sweep in range(first + 1, len(angles)):
+            if (angles[sweep] - angles[first]) % 360.0 != 0:
+                break
+            previous, current = self.fields[sweep - 1], self.fields[sweep]
+            steps = np.diff(np.concatenate((previous.elevation.values, current.elevation.values)))
+            if not (np.all(steps > 0) or np.all(steps < 0)):
+                break  # Repeated elevations or a reversal start another scan.
+            dt = np.diff(np.concatenate((previous.time.values, current.time.values)))
+            if dt.dtype.kind == "m":
+                dt = dt / np.timedelta64(1, "s")
+            join = previous.time.size - 1
+            cadence = np.delete(dt, join)
+            cadence = cadence[cadence > 0]
+            # Do not bridge a time gap between separate acquisitions.
+            max_gap = 3 * np.median(cadence) if cadence.size else 0
+            if not np.all(dt >= 0) or dt[join] > max_gap:
+                break
+            selected.append(sweep)
+        return selected
+
+    def _extract_native_rhi(self, field_name="dBZ", range_mode=None, azimuth=None):
+        """Extract one observed vertical scan at its actual azimuth."""
+        selected = self._native_rhi_sweeps(azimuth)
+        field_name = self.resolve_field_name(field_name, sweep=selected[0], range_mode=range_mode)
         range_mode = self._resolve_field_range_mode(field_name, range_mode=range_mode)
-        radar_distance = []
         field_rows = []
+        gate_codes = {}
         x_rows = []
         y_rows = []
         z_rows = []
@@ -1227,7 +1517,9 @@ class PRD(object):
         elevation_rows = []
         source_sweeps = []
         nominal_distance = None
-        for sweep in np.asarray(self.scan_info.sweep.values, dtype=np.int32):
+        for sweep in selected:
+            if field_name not in self.fields[sweep]:
+                break
             sweep_field = self.get_sweep_field(sweep, field_name, range_mode=range_mode)
             field_values = np.asarray(sweep_field.values, dtype=np.float64)
             x_coords = np.asarray(sweep_field.x.values, dtype=np.float64)
@@ -1238,8 +1530,14 @@ class PRD(object):
             azimuth = np.broadcast_to(np.asarray(sweep_field.azimuth.values, dtype=np.float64)[:, None], field_values.shape)
             elevation = np.broadcast_to(np.asarray(sweep_field.elevation.values, dtype=np.float64)[:, None], field_values.shape)
             ranges = np.broadcast_to(np.asarray(sweep_field.range.values, dtype=np.float64)[None, :], field_values.shape)
-            distance_ground = np.hypot(x_coords, y_coords)
             field_rows.append(field_values)
+            for code, bits in self._section_masks(sweep, field_name, range_mode).items():
+                mask = np.unpackbits(bits, axis=1, count=field_values.shape[1]).view(bool)
+                mask &= np.isnan(field_values)
+                if mask.any():
+                    if sweep not in gate_codes:
+                        gate_codes[sweep] = np.where(np.isfinite(field_values), 5, 3).astype(np.int8)
+                    gate_codes[sweep][mask] = code
             x_rows.append(x_coords)
             y_rows.append(y_coords)
             z_rows.append(z_coords)
@@ -1248,48 +1546,62 @@ class PRD(object):
             az_rows.append(azimuth)
             range_rows.append(ranges)
             elevation_rows.append(elevation)
-            radar_distance.append(distance_ground)
             source_sweeps.append(np.full(field_values.shape[0], sweep, dtype=np.int32))
-            if nominal_distance is None:
-                nominal_distance = distance_ground[0]
-        section = self._build_section_dataset(
+            if nominal_distance is None or field_values.shape[1] > nominal_distance.size:
+                nominal_distance = np.hypot(x_coords[0], y_coords[0])
+
+        def combine(groups):
+            if all(group.shape[1] == nominal_distance.size for group in groups):
+                return np.concatenate(groups, axis=0)
+            return self._pad_section_rows(row for group in groups for row in group)
+
+        return self._build_section_dataset(
             field_name=field_name,
             distance=np.asarray(nominal_distance, dtype=np.float64),
-            field_values=np.concatenate(field_rows, axis=0),
-            x_coords=np.concatenate(x_rows, axis=0),
-            y_coords=np.concatenate(y_rows, axis=0),
-            z_coords=np.concatenate(z_rows, axis=0),
-            lon_coords=np.concatenate(lon_rows, axis=0),
-            lat_coords=np.concatenate(lat_rows, axis=0),
-            azimuth=np.concatenate(az_rows, axis=0),
-            ranges=np.concatenate(range_rows, axis=0),
-            elevation=np.concatenate(elevation_rows, axis=0),
+            field_values=combine(field_rows),
+            x_coords=combine(x_rows),
+            y_coords=combine(y_rows),
+            z_coords=combine(z_rows),
+            lon_coords=combine(lon_rows),
+            lat_coords=combine(lat_rows),
+            azimuth=combine(az_rows),
+            ranges=combine(range_rows),
+            elevation=combine(elevation_rows),
             source_sweep=np.concatenate(source_sweeps, axis=0),
             section_type="rhi",
+            gate_codes=gate_codes,
             range_mode=range_mode,
             interpolation="native",
+            extra_attrs={
+                "target_azimuth": float(self.scan_info.fixed_angle.values[selected[0]]),
+                "radar_altitude_m": self._site_altitude(),
+                "effective_earth_radius_m": float(self.effective_earth_radius),
+            },
         )
-        section["distance_ground"] = (("sweep", "distance"), np.concatenate(radar_distance, axis=0))
-        section["distance_ground"].attrs = {
-            "units": "meters",
-            "standard_name": "ground_distance_from_radar",
-            "long_name": "ground distance used on the vertical-section x axis",
-        }
-        return section
 
     def extract_rhi(self, azimuth=None, field_name="dBZ", range_mode=None):
-        """Extract an RHI-style section from PPI or native-RHI scans."""
-        field_name = self.resolve_field_name(field_name, range_mode=range_mode)
-        range_mode = self._resolve_field_range_mode(field_name, range_mode=range_mode)
+        """Extract an RHI from PPI sweeps or select a native vertical scan.
+
+        Native RHI selects the closest observed azimuth, using the first
+        sweep for omitted azimuths and ties. Its target_azimuth attribute
+        records the observed direction. Repeated scans remain separate.
+        """
+        self._require_altitude()
         scan_type = str(np.asarray(self.scan_info.scan_type).item())
         if scan_type == "ppi":
+            field_name = self.resolve_field_name(field_name, range_mode=range_mode)
             return self._extract_ppi_rhi(azimuth, field_name=field_name, range_mode=range_mode)
         if scan_type == "rhi":
-            return self._extract_native_rhi(field_name=field_name, range_mode=range_mode)
+            return self._extract_native_rhi(field_name=field_name, range_mode=range_mode, azimuth=azimuth)
         raise ValueError("extract_rhi only supports ppi and rhi scans.")
+
+    def _require_altitude(self):
+        if not np.isfinite(self._site_altitude()):
+            raise ValueError("Missing radar altitude. Supply station_alt in metres before computing gate positions.")
 
     def _grid_reflectivity_volume_xy(self, XRange, YRange, level_heights, range_mode=None, blind_method="mask"):
         fillvalue = -999.0
+        self._require_altitude()
         GridX, GridY = np.meshgrid(XRange, YRange, indexing="ij")
         level_heights = np.asarray(level_heights, dtype=np.float64)
         range_mode = self._resolve_field_range_mode("dBZ", range_mode=range_mode)
@@ -1354,6 +1666,7 @@ class PRD(object):
         :param YRange: np.ndarray, 1d, units:meters
         :return:
         """
+        self._require_altitude()
         GridX, GridY = np.meshgrid(XRange, YRange, indexing="ij")
         range_mode = self._resolve_field_range_mode("dBZ", range_mode=range_mode)
         self.get_vol_data(field_name="dBZ", fillvalue=-999., range_mode=range_mode)
@@ -1390,6 +1703,7 @@ class PRD(object):
         :param level_height: target height, units: meters
         :return:
         """
+        self._require_altitude()
         GridX, GridY = np.meshgrid(XRange, YRange, indexing="ij")
         range_mode = self._resolve_field_range_mode("dBZ", range_mode=range_mode)
         self.get_vol_data(field_name="dBZ", fillvalue=-999., range_mode=range_mode)
@@ -1427,6 +1741,7 @@ class PRD(object):
         :param level_heights: np.ndarray, 1d, units:meters
         :return:
         """
+        self._require_altitude()
         GridX, GridY = np.meshgrid(XRange, YRange, indexing="ij")
         range_mode = self._resolve_field_range_mode("dBZ", range_mode=range_mode)
         self.get_vol_data(field_name="dBZ", fillvalue=-999., range_mode=range_mode)
@@ -1653,50 +1968,7 @@ class PRD(object):
             range_mode=range_mode,
             **kwargs
         )
-        self.product.coords["z_wind"] = np.asarray(volume["z_wind"].values, dtype=np.float64)
-        self.product.coords["x_wind"] = np.asarray(volume["x_wind"].values, dtype=np.float64)
-        self.product.coords["y_wind"] = np.asarray(volume["y_wind"].values, dtype=np.float64)
-        variable_map = {
-            self._product_name("WIND_VOLUME_u", range_mode): "u",
-            self._product_name("WIND_VOLUME_v", range_mode): "v",
-            self._product_name("WIND_VOLUME_speed", range_mode): "wind_speed",
-            self._product_name("WIND_VOLUME_direction", range_mode): "wind_direction",
-            self._product_name("WIND_VOLUME_fit_rmse", range_mode): "fit_rmse",
-            self._product_name("WIND_VOLUME_valid_count", range_mode): "valid_count",
-            self._product_name("WIND_VOLUME_source_sweep_count", range_mode): "source_sweep_count",
-            self._product_name("WIND_VOLUME_neighbor_count", range_mode): "neighbor_count",
-            self._product_name("WIND_VOLUME_effective_vertical_support", range_mode): "effective_vertical_support",
-            self._product_name("WIND_VOLUME_sweep_spread_m", range_mode): "sweep_spread_m",
-            self._product_name("WIND_VOLUME_quality_score", range_mode): "quality_score",
-            self._product_name("WIND_VOLUME_quality_flag", range_mode): "quality_flag",
-        }
-        for target_name, source_name in variable_map.items():
-            self.product[target_name] = (
-                ("z_wind", "x_wind", "y_wind"),
-                np.asarray(volume[source_name].values),
-            )
-            self.product[target_name].attrs = dict(volume[source_name].attrs)
-            self.product[target_name].attrs["source_volume"] = "WIND_VOLUME"
-            self.product[target_name].attrs["references"] = volume.attrs.get("references", "[]")
-        self.product.coords["z_wind"].attrs = dict(volume["z_wind"].attrs)
-        self.product.coords["x_wind"].attrs = dict(volume["x_wind"].attrs)
-        self.product.coords["y_wind"].attrs = dict(volume["y_wind"].attrs)
-        self.product.attrs["WIND_VOLUME_config"] = json.dumps(
-            {
-                "method": volume.attrs.get("method", "single_radar_horizontal_wind_volume"),
-                "source_method": volume.attrs.get("source_method", "VVP"),
-                "range_mode": range_mode,
-                "grid_definition": "xy",
-                "selection_mode": volume.attrs.get("selection_mode", "auto"),
-                "selected_sweeps": volume.attrs.get("selected_sweeps", "[]"),
-                "workers_used": volume.attrs.get("workers_used", 1),
-                "parallel_mode": volume.attrs.get("parallel_mode", "serial"),
-                "velocity_field_used_by_sweep": volume.attrs.get("velocity_field_used_by_sweep", "{}"),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        return volume
+        return self._store_wind_volume(volume, range_mode, "xy")
 
     def add_product_WIND_VOLUME_lonlat(
         self,
@@ -1720,40 +1992,38 @@ class PRD(object):
             range_mode=range_mode,
             **kwargs
         )
-        self.product.coords["z_wind_geo"] = np.asarray(volume["z_wind_geo"].values, dtype=np.float64)
-        self.product.coords["lon_wind"] = np.asarray(volume["lon_wind"].values, dtype=np.float64)
-        self.product.coords["lat_wind"] = np.asarray(volume["lat_wind"].values, dtype=np.float64)
+        return self._store_wind_volume(volume, range_mode, "lonlat")
+
+    def _store_wind_volume(self, volume, range_mode, grid):
+        """Validate all shared axes before updating any wind product."""
+        prefix = "WIND_VOLUME" if grid == "xy" else "WIND_VOLUME_geo"
+        axes = volume["u"].dims
+        sources = (
+            "u", "v", "wind_speed", "wind_direction", "fit_rmse", "valid_count",
+            "source_sweep_count", "neighbor_count", "effective_vertical_support",
+            "sweep_spread_m", "quality_score", "quality_flag",
+        )
         variable_map = {
-            self._product_name("WIND_VOLUME_geo_u", range_mode): "u",
-            self._product_name("WIND_VOLUME_geo_v", range_mode): "v",
-            self._product_name("WIND_VOLUME_geo_speed", range_mode): "wind_speed",
-            self._product_name("WIND_VOLUME_geo_direction", range_mode): "wind_direction",
-            self._product_name("WIND_VOLUME_geo_fit_rmse", range_mode): "fit_rmse",
-            self._product_name("WIND_VOLUME_geo_valid_count", range_mode): "valid_count",
-            self._product_name("WIND_VOLUME_geo_source_sweep_count", range_mode): "source_sweep_count",
-            self._product_name("WIND_VOLUME_geo_neighbor_count", range_mode): "neighbor_count",
-            self._product_name("WIND_VOLUME_geo_effective_vertical_support", range_mode): "effective_vertical_support",
-            self._product_name("WIND_VOLUME_geo_sweep_spread_m", range_mode): "sweep_spread_m",
-            self._product_name("WIND_VOLUME_geo_quality_score", range_mode): "quality_score",
-            self._product_name("WIND_VOLUME_geo_quality_flag", range_mode): "quality_flag",
+            self._product_name(prefix + "_" + name.removeprefix("wind_"), range_mode): name
+            for name in sources
         }
+        self._set_product_axes(
+            {axis: np.asarray(volume[axis].values, dtype=np.float64) for axis in axes}, *variable_map
+        )
         for target_name, source_name in variable_map.items():
-            self.product[target_name] = (
-                ("z_wind_geo", "lon_wind", "lat_wind"),
-                np.asarray(volume[source_name].values),
-            )
+            self.product[target_name] = (axes, np.asarray(volume[source_name].values))
             self.product[target_name].attrs = dict(volume[source_name].attrs)
-            self.product[target_name].attrs["source_volume"] = "WIND_VOLUME_geo"
+            self.product[target_name].attrs["source_volume"] = prefix
+            self.product[target_name].attrs["range_mode"] = range_mode
             self.product[target_name].attrs["references"] = volume.attrs.get("references", "[]")
-        self.product.coords["z_wind_geo"].attrs = dict(volume["z_wind_geo"].attrs)
-        self.product.coords["lon_wind"].attrs = dict(volume["lon_wind"].attrs)
-        self.product.coords["lat_wind"].attrs = dict(volume["lat_wind"].attrs)
-        self.product.attrs["WIND_VOLUME_geo_config"] = json.dumps(
+        for axis in axes:
+            self.product.coords[axis].attrs = dict(volume[axis].attrs)
+        self.product.attrs[prefix + "_config"] = json.dumps(
             {
                 "method": volume.attrs.get("method", "single_radar_horizontal_wind_volume"),
                 "source_method": volume.attrs.get("source_method", "VVP"),
                 "range_mode": range_mode,
-                "grid_definition": "lonlat",
+                "grid_definition": grid,
                 "selection_mode": volume.attrs.get("selection_mode", "auto"),
                 "selected_sweeps": volume.attrs.get("selected_sweeps", "[]"),
                 "workers_used": volume.attrs.get("workers_used", 1),
@@ -1971,7 +2241,9 @@ class PRD(object):
             )
             vol_azimuth.append(azimuth)
             vol_range.append(ranges)
-            vol_value.append(np.where(np.isnan(values), fillvalue, values).astype(np.float64))
+            # _extract_sweep_volume already returns a sorted float64 copy.
+            np.copyto(values, fillvalue, where=np.isnan(values))
+            vol_value.append(values)
         radar_height = float(self.scan_info["altitude"].values)
         radar_lon_0 = float(self.scan_info["longitude"].values)
         radar_lat_0 = float(self.scan_info["latitude"].values)
@@ -2079,6 +2351,10 @@ def grid_3d_network_xy(
     YRange = np.asarray(YRange, dtype=np.float64)
     level_heights = np.asarray(level_heights, dtype=np.float64)
 
+    from ..io.util import _require_site_coordinates
+
+    for radar in radars:
+        _require_site_coordinates(radar)
     radar_lons = np.array([float(radar.scan_info["longitude"].values) for radar in radars], dtype=np.float64)
     radar_lats = np.array([float(radar.scan_info["latitude"].values) for radar in radars], dtype=np.float64)
     if lon_0 is None:
@@ -2142,13 +2418,30 @@ def grid_3d_network_xy(
 class AzimuthSortedPRD:
     """Lightweight azimuth-sorted view of a PRD volume."""
 
-    __slots__ = ("scan_info", "fields", "product", "effective_earth_radius")
+    __slots__ = ("scan_info", "fields", "product", "effective_earth_radius", "metadata", "gate_flags")
 
-    def __init__(self, scan_info=None, fields=None, product=None, effective_earth_radius=None):
+    def __init__(self, scan_info=None, fields=None, product=None, effective_earth_radius=None, *,
+                 metadata=None, gate_flags=None):
+        self.metadata = {} if metadata is None else metadata
+        self.gate_flags = {} if gate_flags is None else gate_flags
         self.scan_info = scan_info
         self.fields = [] if fields is None else list(fields)
         self.product = xr.Dataset() if product is None else product
         self.effective_earth_radius = effective_earth_radius
+
+    def get_gate_mask(self, sweep, field_name, code, range_mode=None, sort_by_azimuth=False):
+        """Return source flags on the already sorted, aligned view grid."""
+        if code not in (0, 1, 2, 4):
+            raise ValueError("gate code must be 0, 1, 2 or 4")
+        sweep = PRD._sweep_index(self, sweep)
+        shape = self.fields[sweep][field_name].shape
+        masks = getattr(self, "gate_flags", {}).get(code, {}).get(field_name, {}).get(sweep)
+        if not masks:
+            return np.zeros(shape, dtype=bool)
+        return np.unpackbits(masks["aligned"], axis=1, count=shape[1]).view(bool)
+
+    get_range_folded = PRD.get_range_folded
+    get_below_threshold = PRD.get_below_threshold
 
 
 PRD_AZ = AzimuthSortedPRD

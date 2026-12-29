@@ -136,6 +136,24 @@ class WebViewerSecurityTests(unittest.TestCase):
             self.skipTest(f"Flask viewer dependencies are unavailable: {exc}")
         return create_app(allowed_roots=[allowed_root], auth_token="test-token")
 
+    def test_unknown_site_is_valid_json(self):
+        import json
+        from test_public_io_contracts import sab_fixture
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "anonymous.bin"
+            path.write_bytes(sab_fixture())
+            client = self._create_app(tmpdir).test_client()
+            headers = {"X-PYCWR-Token": "test-token"}
+            with self.assertWarns(UserWarning):
+                response = client.get("/api/metadata", query_string={"path": str(path)}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            metadata = json.loads(response.data, parse_constant=self.fail)
+            self.assertEqual(metadata["site"], dict(longitude=None, latitude=None, altitude=None))
+            for endpoint in ("/plot/ppi_map.png", "/plot/ppi.png"):
+                image = client.get(endpoint, query_string={"path": str(path)}, headers=headers)
+                self.assertEqual(image.status_code, 400)
+
     def test_api_requires_token(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             app = self._create_app(tmpdir)

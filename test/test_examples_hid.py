@@ -5,18 +5,15 @@ from pathlib import Path
 import matplotlib
 import numpy as np
 
+if __spec__ and __spec__.parent:
+    from ._archive_samples import Z9046, require_archive
+else:
+    from _archive_samples import Z9046, require_archive
+
 matplotlib.use("Agg")
 
 
 class HydrometeorExampleTests(unittest.TestCase):
-    @staticmethod
-    def _sample_path():
-        return (
-            Path(__file__).resolve().parents[2]
-            / "Z9046"
-            / "Z_RADR_I_Z9046_20260317065928_O_DOR_SAD_CAP_FMT.bin.bz2"
-        )
-
     def test_temperature_profile_interpolation_example(self):
         from pycwr.retrieve import interpolate_temperature_profile
 
@@ -62,9 +59,7 @@ class HydrometeorExampleTests(unittest.TestCase):
         from pycwr.draw._plot_core import resolve_field_style
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         self.assertNotIn("HCL", prd.available_fields(sweep=0))
@@ -114,9 +109,7 @@ class HydrometeorExampleTests(unittest.TestCase):
     def test_prd_inplace_classification_without_profile(self):
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample))
         returned = prd.add_hydrometeor_classification(
@@ -137,9 +130,7 @@ class HydrometeorExampleTests(unittest.TestCase):
             self.skipTest(f"Flask viewer dependencies are unavailable: {exc}")
         from pycwr.io import read_auto
 
-        sample = self._sample_path()
-        if not sample.exists():
-            self.skipTest("sample radar file is not available in this workspace")
+        sample = require_archive(Z9046)
 
         prd = read_auto(str(sample)).classify_hydrometeors(inplace=False, band="C")
         with tempfile.TemporaryDirectory() as tmpdir:

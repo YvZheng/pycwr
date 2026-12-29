@@ -1,3 +1,4 @@
+"""Manual layout check with synthetic fields and the explicit CN_ref palette."""
 import argparse
 from pathlib import Path
 import sys
@@ -21,6 +22,7 @@ warnings.filterwarnings(
     message="The input coordinates to pcolormesh are interpreted as cell centers.*",
 )
 
+import pycwr.draw.colormap  # Register CN_ref before the direct Matplotlib calls.
 from pycwr.core.transforms import antenna_vectors_to_cartesian_cwr, cartesian_to_geographic_aeqd
 from pycwr.draw._plot_core import (
     CartesianReferenceOptions,
@@ -66,8 +68,8 @@ def legacy_plot_ppi(ax, x_m, y_m, radar_data, title, vmin=-5.0, vmax=75.0, cmap=
     ax.set_aspect("equal")
     ax.set_xlim([-range_cycle, range_cycle])
     ax.set_ylim([-range_cycle, range_cycle])
-    ax.set_xlabel("Distance From Radar In East (Uints:km)")
-    ax.set_ylabel("Distance From Radar In North (Uints:km)")
+    ax.set_xlabel("Distance From Radar In East (km)")
+    ax.set_ylabel("Distance From Radar In North (km)")
     ax.set_title(title)
     cbar = ax.figure.colorbar(mesh, ax=ax, ticks=levels)
     cbar.set_ticklabels(legacy_fix_ticks(levels))
@@ -86,8 +88,8 @@ def legacy_plot_section(ax, mesh_xy_m, mesh_z_m, field_data, title, height_km=(0
         norm=norm,
         shading="auto",
     )
-    ax.set_xlabel("Distance From Section Start (Uints:km)")
-    ax.set_ylabel("Height (Uints:km)")
+    ax.set_xlabel("Distance From Section Start (km)")
+    ax.set_ylabel("Height (km)")
     ax.set_title(title)
     ax.set_ylim(list(height_km))
     ax.grid(True, zorder=15)
@@ -219,7 +221,7 @@ def build_comparison_figure(output_path, include_map=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate before/after draw-module comparison figures.")
+    parser = argparse.ArgumentParser(description="Check the layout of synthetic PPI and section plots.")
     parser.add_argument(
         "--output",
         default="test/artifacts/draw_compare.png",

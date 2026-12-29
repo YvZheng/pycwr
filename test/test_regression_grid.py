@@ -1,5 +1,7 @@
 """Grid-product consistency checks that also serve as low-level examples."""
 
+import subprocess
+import sys
 import unittest
 import warnings
 
@@ -23,6 +25,18 @@ class RadarGridConsistencyTests(unittest.TestCase):
             np.testing.assert_allclose(backend.get_CR_xy(*args, -999.), [[15.]])
             np.testing.assert_allclose(backend.get_CAPPI_xy(*args, 0., -999.), [[15.]])
 
+    def test_python_grid_accepts_compiled_and_legacy_angle_keywords(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        expected = RadarGridC.antenna_to_cartesian(1500., 90., 1., 100.)
+        for backend in (RadarGrid, RadarGridC):
+            pos = backend.antenna_to_cartesian(ranges=1500., azimuth=90., elevation=1., h=100.)
+            np.testing.assert_allclose(pos, expected, atol=1e-8)
+        legacy = RadarGrid.antenna_to_cartesian(ranges=1500., azimuths=90., elevations=1., h=100.)
+        np.testing.assert_allclose(legacy, expected, atol=1e-8)
+        with self.assertRaises(TypeError):
+            RadarGrid.antenna_to_cartesian(1500., azimuth=80., azimuths=90., elevation=1., h=100.)
+
     def test_load_radargrid_backend_falls_back_on_numpy_abi_warning(self):
         from pycwr import core
 
@@ -39,6 +53,36 @@ class RadarGridConsistencyTests(unittest.TestCase):
 
         self.assertIs(backend, core.RadarGrid)
         self.assertTrue(any("Falling back to pycwr.core.RadarGrid" in str(item.message) for item in caught))
+
+    def test_grid_consumers_share_fallback_on_first_import(self):
+        # A new interpreter is required to catch eager imports before the ABI check.
+        subprocess.run([sys.executable, "-c", """
+import importlib.abc, importlib.util, sys, warnings
+
+class IncompatibleGrid(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    calls = 0
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "pycwr.core.RadarGridC":
+            self.calls += 1
+            return importlib.util.spec_from_loader(fullname, self)
+
+    def exec_module(self, module):
+        raise ValueError("numpy.dtype size changed")
+
+loader = IncompatibleGrid()
+sys.meta_path.insert(0, loader)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    from pycwr.core import NRadar, RadarGrid, RadarGridC
+    from pycwr.core.RadarGridC import xy_to_azimuth
+    from pycwr.interp import RadarInterp
+assert loader.calls == 1
+assert RadarGridC is RadarGrid
+assert NRadar.get_CR_xy is RadarGrid.get_CR_xy
+assert RadarInterp.get_CAPPI_3d is RadarGrid.get_CAPPI_3d
+assert any("Falling back" in str(item.message) for item in caught)
+"""], check=True)
 
     @staticmethod
     def _synthetic_volume(sweep_values):

@@ -606,7 +606,9 @@ def apply_hydrometeor_classification(
             output_field,
             attrs=_hcl_field_attrs(method, band, used_temperature=("temperature" in results)),
         )
+        updated = [output_field]
         if confidence_field is not None:
+            updated.append(confidence_field)
             dataset[confidence_field] = _build_data_array(
                 reference,
                 results["confidence"],
@@ -614,6 +616,7 @@ def apply_hydrometeor_classification(
                 attrs=_confidence_field_attrs(output_field, method),
             )
         if temperature_field is not None and "temperature" in results:
+            updated.append(temperature_field)
             source = "environmental profile"
             if sweep_temperature is not None:
                 source = "explicit temperature field"
@@ -624,8 +627,8 @@ def apply_hydrometeor_classification(
                 attrs=_temperature_field_attrs(source, method),
             )
 
-    if hasattr(target, "_invalidate_cached_views"):
-        target._invalidate_cached_views()
+        if hasattr(target, "_invalidate_cached_views"):
+            target._invalidate_cached_views(sweep=sweep, replaced_fields=updated)
     return target
 
 

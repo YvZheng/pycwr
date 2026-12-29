@@ -1,8 +1,8 @@
 numpy
-pandas<3; sys_platform != 'win32' or platform_machine != 'ARM64'
-pandas>=3,<4; sys_platform == 'win32' and platform_machine == 'ARM64'
+pandas
 pyproj
 scipy
 xarray
-netCDF4
+# Python 3.9's last xarray release needs cftime for some NetCDF3 timestamps.
+cftime; python_version < "3.10"
 easydict

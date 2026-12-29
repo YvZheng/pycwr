@@ -1,8 +1,7 @@
 [build-system]
 requires = [
     "Cython>=3",
-    "setuptools>=64,<77",
-    "wheel<0.45",
+    "setuptools>=70.1",
     "numpy",
 ]
 build-backend = "setuptools.build_meta"

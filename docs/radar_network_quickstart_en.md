@@ -1,434 +1,109 @@
-# PyCWR Radar Network Quickstart
+# Radar network quickstart
 
-This guide is for first-time users who want to build a multi-radar network product with `pycwr`.
+[中文](radar_network_quickstart.md) · [API reference](api_reference.md#pycwrinterp) · [Testing](../test/README.md)
 
-The goal is simple:
+Start with one public volume to check the grid, time and NetCDF output. Then substitute data from your own stations. Follow the [README](../README.md#5-minute-quickstart) to install the core package from source, fetch ZG170 and enter the sample directory.
 
-- combine multiple radars into one 3D network volume
-- derive common products such as `CR`, `VIL`, and `ET`
-- save the result as NetCDF for later analysis or plotting
+The examples require the **1.1.0 development version**. They rely on the WSR-98D file header to locate ZG170. Earlier network code could pick an incorrect location for an unlisted station and leave the entire target grid empty.
 
-If you only want the shortest working example, jump to section 3.
-
----
-
-## 1. What you will use
-
-The recommended high-level entrypoints are:
-
-```python
-from pycwr.interp import run_radar_network_3d, radar_network_3d_to_netcdf
-```
-
-In most cases, you do not need to grid each radar manually and then combine them yourself.
-`run_radar_network_3d(...)` already handles the full workflow.
-
-It will:
-
-1. find the nearest radar file for each radar directory
-2. read the files and interpolate them onto one common lat/lon grid
-3. compose a 3D network reflectivity volume
-4. optionally derive `CR`, `VIL`, and `ET`
-5. optionally write the output NetCDF file
-
----
-
-## 2. Recommended directory layout
-
-The best beginner-friendly layout is one directory per radar:
-
-```text
-/data/radar_network/
-├── Z9001/
-│   ├── Z_RADR_I_Z9001_20260317070000_O_DOR_....bin.bz2
-│   └── Z_RADR_I_Z9001_20260317070600_O_DOR_....bin.bz2
-├── Z9002/
-│   ├── Z_RADR_I_Z9002_20260317065930_O_DOR_....bin.bz2
-│   └── Z_RADR_I_Z9002_20260317070530_O_DOR_....bin.bz2
-└── Z9003/
-    └── Z_RADR_I_Z9003_20260317070010_O_DOR_....bin.bz2
-```
-
-Important notes:
-
-- `radar_dirs` is a list of directories, not a list of files
-- filenames must contain a parseable `YYYYMMDDHHMMSS` timestamp
-- each radar directory may contain many files; `pycwr` picks the one nearest to `target_time`
-
----
-
-## 3. Shortest working example
+## From a volume to NetCDF
 
 ```python
 from pycwr.interp import run_radar_network_3d
 
 dataset = run_radar_network_3d(
-    target_time="2026-03-17T07:00:00",
-    radar_dirs=[
-        "/data/radar_network/Z9001",
-        "/data/radar_network/Z9002",
-        "/data/radar_network/Z9003",
-    ],
-    lon_min=118.0,
-    lon_max=122.0,
-    lat_min=29.0,
-    lat_max=32.0,
-    lon_res_deg=0.01,
-    lat_res_deg=0.01,
+    target_time="2026-03-29T06:48:00",
+    radar_dirs=["."], pattern="*ZG170*.bin.bz2",
+    lon_min=112.8, lon_max=113.3, lat_min=22.9, lat_max=23.4,
+    lon_res_deg=0.01, lat_res_deg=0.01,
     level_heights=[1000.0, 3000.0, 5000.0, 7000.0],
-    field_names=["dBZ"],
-    output_products=["CR", "VIL", "ET"],
-    parallel=False,
-    output_path="./radar_network_20260317070000.nc",
+    field_names=["dBZ"], output_products=["CR", "VIL", "ET"],
+    parallel=False, plot=False, output_path="network.nc",
 )
-
-print(dataset)
-print(dataset.data_vars)
-print(dataset.attrs)
+print(dataset["dBZ"].shape, dataset["CR"].shape)
+print(int(dataset["CR"].count()))
+print(dataset.attrs["radar_count"], dataset.attrs["radar_files"])
 ```
 
-This produces:
-
-- a 3D network reflectivity volume: `dBZ`
-- a 2D composite reflectivity product: `CR`
-- a 2D vertically integrated liquid product: `VIL`
-- a 2D echo-top product: `ET`
-- a NetCDF file: `./radar_network_20260317070000.nc`
-
-For a first run, keep `parallel=False` so debugging is easier.
-
----
-
-## 4. What comes back
-
-The return value is an `xarray.Dataset`.
-
-Common data variables:
-
-- `dBZ`: 3D network reflectivity, usually with dimensions `("z", "lat", "lon")`
-- `CR`: 2D composite reflectivity
-- `VIL`: 2D vertically integrated liquid
-- `ET`: 2D echo-top height
-- `coverage_count`: how many radars can really observe each grid point
-- `blind_mask`: blind-zone mask
-
-Common coordinates:
-
-- `z`
-- `lat`
-- `lon`
-
-Common attributes:
-
-- `composite_method`
-- `field_range_mode`
-- `output_products`
-- `qc_applied_by_radar`
-- `plot_files`
-
-Example:
-
-```python
-level0 = dataset["dBZ"].isel(z=0)
-print(level0.shape)
-```
-
-You can also reopen the file with `xarray`:
+Expect shapes `(4, 51, 51)` and `(51, 51)`, one station and 1,635 non-missing `CR` cells for this ZG170 file. Check the cell count and station location together. The result is an `xarray.Dataset`. Use a writable directory and preserve any existing file named `network.nc` before running.
 
 ```python
 import xarray as xr
 
-ds = xr.load_dataset("./radar_network_20260317070000.nc")
-print(ds)
+with xr.open_dataset("network.nc") as saved:
+    print(saved["dBZ"].isel(z=0).shape)
+    print(saved.attrs["target_time"])
 ```
 
----
+| Data | Interpretation |
+| --- | --- |
+| `dBZ(z, lat, lon)` | Reflectivity volume. Heights are metres above mean sea level. The first slice is at 1,000 m |
+| `CR`, `VIL`, `ET` | Composite reflectivity, vertically integrated liquid water and echo top height, each on `(lat, lon)` |
+| `coverage_count`, `blind_mask` | Number of radars able to observe each cell. A blind mask of 1 means no coverage |
+| `dataset.attrs` | Inspect `radar_files`, `radar_count`, `actual_max_range_km_by_field` and `qc_applied_by_radar` |
 
-## 5. Key parameters that beginners should understand
+## Add stations
 
-### `target_time`
-
-The target scan time. You can pass:
-
-- a `datetime`
-- an ISO string such as `"2026-03-17T07:00:00"`
-
-`pycwr` will choose the nearest file in each radar directory.
-
-### `radar_dirs`
-
-A list of radar directories:
-
-```python
-radar_dirs=[
-    "/data/radar_network/Z9001",
-    "/data/radar_network/Z9002",
-]
-```
-
-### `lon_min / lon_max / lat_min / lat_max`
-
-The geographic extent of the network domain, in degrees.
-
-### `lon_res_deg / lat_res_deg`
-
-Grid spacing in degrees.
-
-- `0.01` is a reasonable first choice
-- smaller values create denser grids and higher memory usage
-
-### `level_heights`
-
-Vertical levels in meters:
-
-```python
-level_heights=[1000.0, 3000.0, 5000.0, 7000.0]
-```
-
-### `field_names`
-
-Fields to mosaic:
-
-```python
-field_names=["dBZ"]
-```
-
-You can also request more than one field:
-
-```python
-field_names=["dBZ", "ZDR"]
-```
-
-If one radar does not carry a requested field, `pycwr` skips that radar for that field.
-For the first run, start with `["dBZ"]`.
-
-### `output_products`
-
-Additional derived products, usually:
-
-- `CR`
-- `VIL`
-- `ET`
-
-### `output_path`
-
-If provided, the dataset is written automatically to NetCDF.
-
----
-
-## 6. A practical recommended template
-
-```python
-from pycwr.interp import run_radar_network_3d
-
-dataset = run_radar_network_3d(
-    target_time="2026-03-17T07:00:00",
-    radar_dirs=[
-        "/data/radar_network/Z9001",
-        "/data/radar_network/Z9002",
-        "/data/radar_network/Z9003",
-    ],
-    lon_min=118.0,
-    lon_max=122.0,
-    lat_min=29.0,
-    lat_max=32.0,
-    lon_res_deg=0.01,
-    lat_res_deg=0.01,
-    level_heights=[1000.0, 3000.0, 5000.0, 7000.0],
-    field_names=["dBZ"],
-    output_products=["CR", "VIL", "ET"],
-    composite_method="quality_weighted",
-    max_range_km=460.0,
-    blind_method="hybrid",
-    parallel=False,
-    output_path="./network_20260317070000.nc",
-)
-```
-
-This is a safe starting template for real use.
-
----
-
-## 7. Check which files will be selected
-
-Before you run the full workflow, you can inspect candidate files:
+**Use one directory per station.** The selector picks the closest scan within the time window from each directory. Mixing several stations in a directory selects only one file. Keep the site ID and 14-digit UTC timestamp in the filename.
 
 ```python
 from pycwr.interp import discover_radar_files, select_radar_files
 
-radar_dirs = [
-    "/data/radar_network/Z9001",
-    "/data/radar_network/Z9002",
-]
-
-files = discover_radar_files(radar_dirs, pattern="*.bin*")
-print(files)
-
+dirs = ["."]
+pattern = "*ZG170*.bin.bz2"
+print(discover_radar_files(dirs, pattern=pattern))
 selected = select_radar_files(
-    radar_dirs,
-    target_time="2026-03-17T07:00:00",
-    tolerance_minutes=10,
-    pattern="*.bin*",
+    dirs, target_time="2026-03-29T14:48:00+08:00",
+    tolerance_minutes=10, pattern=pattern,
 )
-print(selected)
+for item in selected:
+    print(item["path"], item["scan_time"], item["delta_seconds"])
 ```
 
-This is useful when you need to debug:
+This Beijing time represents the same instant as the UTC time in the first example. The offset from the scan is zero seconds. Times without a time zone are interpreted as UTC.
 
-- why one radar was not selected
-- whether the filename timestamp is parseable
-- whether the time tolerance is too small
+1. Replace `dirs` with the actual station directories, for example `["/data/Z9046", "/data/Z9047"]`. Set `pattern="*.bin*"` to match both stations and choose the observation time.
+2. Inspect the selected files and offsets. The time window is `tolerance_minutes` in `select_radar_files` and `time_tolerance_minutes` in `run_radar_network_3d`. Both default to 10 minutes. A station without a match is omitted. If no station matches, selection raises an error.
+3. Pass the same `radar_dirs=dirs`, `pattern=pattern` and `target_time` to the first example. Adjust the bounds and destination. The development version rejects missing locations. Check the site ID, station table and the coordinates and altitude in the file header.
 
----
+## Common settings
 
-## 8. Config-file workflow
+| Goal | Options |
+| --- | --- |
+| Select fields and products | `field_names` selects volumes. `output_products` selects 2D products. Use `output_products=[]` for volumes alone. Products automatically add `dBZ`. Radial velocity mosaics are unsupported |
+| Set grid and range | Grid steps are in degrees. `dBZ` uses native range by default. Other fields use aligned range. Override with `field_range_mode={"dBZ": "aligned"}`. Use `max_range_km` to limit range |
+| Apply QC | `use_qc=False` by default. For dual-pol QC, set `qc_band` to the actual band. The default is `"C"`. Check which radars received QC because `qc_fallback="original"` by default. The built-in composite method is `"quality_weighted"` |
+| Limit memory | Start with smaller bounds, fewer fields and heights, and `parallel=False`. For multiprocessing, limit `max_workers` and guard the script entry point with `if __name__ == "__main__":` |
+| Control output | Omit `output_path` and leave `output_dir` unset to skip NetCDF. To save later, call `pycwr.interp.radar_network_3d_to_netcdf(dataset, "saved.nc")`. A configured `output_dir` enables automatic filenames |
+| Disable plots | Use `plot=False` in the development version. `plot_overview=False` only hides the coverage overview. Supplying a destination can enable plots when dependencies are available. Use a 0.01° grid for the reference style |
 
-`pycwr` can also read network options from:
+## Reuse a grid
 
-- `.json`
-- `.toml`
-- `.yml`
-- `.yaml`
+Save the JSON below as `network.json` in the working directory. Use `file_pattern` in the file and `pattern` in Python. Explicit arguments take precedence. TOML requires `tomllib`, included with Python 3.11 and later. For YAML install `PyYAML`.
 
-For beginners, YAML is usually the easiest.
-
-Example `network.yml`:
-
-```yaml
-network:
-  radar_dirs:
-    - /data/radar_network/Z9001
-    - /data/radar_network/Z9002
-    - /data/radar_network/Z9003
-  field_names: [dBZ]
-  field_range_mode:
-    dBZ: native
-  lon_min: 118.0
-  lon_max: 122.0
-  lat_min: 29.0
-  lat_max: 32.0
-  lon_res_deg: 0.01
-  lat_res_deg: 0.01
-  level_heights: [1000.0, 3000.0, 5000.0, 7000.0]
-  output_products: [CR, VIL, ET]
-  max_range_km: 460.0
-  composite_method: quality_weighted
-  blind_method: hybrid
-  parallel: false
-  output_dir: ./output
+```json
+{
+  "network": {
+    "radar_dirs": ["."],
+    "file_pattern": "*ZG170*.bin.bz2",
+    "field_names": ["dBZ"],
+    "lon_min": 112.8, "lon_max": 113.3,
+    "lat_min": 22.9, "lat_max": 23.4,
+    "lon_res_deg": 0.01, "lat_res_deg": 0.01,
+    "level_heights": [1000, 3000, 5000, 7000],
+    "output_products": ["CR", "VIL", "ET"],
+    "parallel": false
+  }
+}
 ```
-
-Then run:
 
 ```python
 from pycwr.interp import run_radar_network_3d
 
-dataset = run_radar_network_3d(
-    target_time="2026-03-17T07:00:00",
-    config_path="./network.yml",
+result = run_radar_network_3d(
+    target_time="2026-03-29T06:48:00Z", config_path="network.json", plot=False,
 )
+print(result.attrs["radar_files"])
 ```
 
-This is useful when:
-
-- you have many parameters
-- you want to rerun the same domain many times
-- you want to hand the setup to another user
-
----
-
-## 9. Optional QC before compositing
-
-You can ask `pycwr` to run QC before compositing:
-
-```python
-dataset = run_radar_network_3d(
-    target_time="2026-03-17T07:00:00",
-    radar_dirs=[
-        "/data/radar_network/Z9001",
-        "/data/radar_network/Z9002",
-    ],
-    lon_min=118.0,
-    lon_max=122.0,
-    lat_min=29.0,
-    lat_max=32.0,
-    lon_res_deg=0.01,
-    lat_res_deg=0.01,
-    level_heights=[1000.0, 3000.0],
-    field_names=["dBZ"],
-    use_qc=True,
-    parallel=False,
-)
-```
-
-Notes:
-
-- if `use_qc=True`, reflectivity may be sourced from corrected fields such as `Zc`
-- the dataset attributes record whether QC was actually applied by radar
-- for a first run, it is usually better to get the base network workflow working first
-
----
-
-## 10. Common beginner mistakes
-
-### `No radar files matched the target time within tolerance`
-
-Usually means:
-
-- the target time is wrong
-- the filename does not contain a parseable timestamp
-- the time tolerance is too small
-- `radar_dirs` points to the wrong directories
-
-### The run is too slow or memory-heavy
-
-Usually caused by:
-
-- a very large lon/lat domain
-- very fine `lon_res_deg` / `lat_res_deg`
-- too many `level_heights`
-
-Start small first.
-
-### One field is missing in the result
-
-Usually means:
-
-- some radars do not carry that field
-- the requested `field_names` value is wrong
-- QC changed the actual source field used in the workflow
-
-### Only `dBZ` exists, but no `CR/VIL/ET`
-
-Because you did not request:
-
-```python
-output_products=["CR", "VIL", "ET"]
-```
-
----
-
-## 11. Recommended learning order
-
-If this is your first time:
-
-1. make sure the directory layout is one directory per radar
-2. run `discover_radar_files` / `select_radar_files` first
-3. start with `field_names=["dBZ"]`
-4. start with a small domain and only a few height levels
-5. keep `parallel=False`
-6. add `CR/VIL/ET` after the base workflow works
-7. enable `use_qc=True` only after that
-
----
-
-## 12. Read next
-
-- [Chinese API reference](api_reference_cn.md)
-- [English API reference](api_reference.md)
-- [Draw quickstart](draw_quickstart.md)
-- [README](../README.md)
-- [README_CN](../README_CN.md)
-- [Read the Docs](https://pycwr.readthedocs.io/en/latest/)
-
-If you plan to hand this workflow to complete beginners, it is worth preparing one extra internal example with your own station directories and your own standard network domain.
+Inspect the file with `pycwr.interp.load_network_config("network.json")`. Relative paths resolve from the working directory.

@@ -4,6 +4,8 @@ Configuration file for the PRD Object , modified from Py-art
 注意：距离单位统一到m
 """
 
+from ._color_tables import TABLES as _COLOR_TABLES
+
 FILL_VALUE = -9999.0
 _LIGHT_SPEED = 2.99792458e8
 HYDROMETEOR_CLASS_NAMES_ZH = (
@@ -21,17 +23,11 @@ HYDROMETEOR_CLASS_NAMES_ZH = (
 HYDROMETEOR_CLASS_SHORT_LABELS_ZH = tuple(
     "%d %s" % (index + 1, name) for index, name in enumerate(HYDROMETEOR_CLASS_NAMES_ZH)
 )
-HYDROMETEOR_CLASS_COLORS = (
-    "#9EC5FE",
-    "#1F78B4",
-    "#D9F0FF",
-    "#8FD175",
-    "#FFC857",
-    "#B39DDB",
-    "#F7A35C",
-    "#E67E22",
-    "#D62828",
-    "#FF4FB3",
+# Table 15 indexes categories differently from pycwr HID. Both ice
+# orientations and graupel densities share colours. Hail has no specific
+# entry and takes the "unknown" swatch without changing its class ID.
+HYDROMETEOR_CLASS_COLORS = tuple(
+    _COLOR_TABLES["hcl"].colors[level - 2] for level in (2, 3, 9, 7, 8, 9, 10, 10, 11, 4)
 )
 
 DEFAULT_METADATA = {
@@ -320,9 +316,11 @@ DEFAULT_METADATA = {
         'hydrometeor_class_names_zh': ", ".join(HYDROMETEOR_CLASS_NAMES_ZH),
     },
     "horizontal_signal_noise_ratio":{
+        'units': 'dB',
         'standard_name': 'horizontal signal noise ratio',
     },
     "vertical_signal_noise_ratio":{
+        'units': 'dB',
         'standard_name': 'vertical signal noise_ratio',
     },
     "flag_of_rpv_data":{

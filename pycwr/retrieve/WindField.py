@@ -24,6 +24,7 @@ References
 import concurrent.futures
 import json
 import os
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -112,7 +113,9 @@ def _wind_direction_from_uv(u, v):
     return direction
 
 
-def _solve_weighted_least_squares(design, response, weights=None, max_condition_number=1.0e6):
+def _solve_weighted_least_squares(
+    design, response, weights=None, max_condition_number=1.0e6, *, report_singular_value=True
+):
     """Solve a weighted least-squares system and return coefficients plus diagnostics."""
     response = np.asarray(response, dtype=np.float64).reshape(-1)
     design = np.asarray(design, dtype=np.float64)
@@ -137,11 +140,16 @@ def _solve_weighted_least_squares(design, response, weights=None, max_condition_
         sqrt_weight = np.sqrt(current_weights)
         design_weighted = design_valid * sqrt_weight[:, np.newaxis]
         response_weighted = response_valid * sqrt_weight
-        try:
-            singular_values = np.linalg.svd(design_weighted, compute_uv=False)
-        except np.linalg.LinAlgError:
-            singular_values = np.array([np.nan], dtype=np.float64)
-        smallest_singular_value = float(np.min(singular_values)) if singular_values.size else np.nan
+        # VVP reports the condition number, but does not expose the separate
+        # design-matrix singular value used by VAD.
+        smallest_singular_value = np.nan
+        if report_singular_value:
+            try:
+                singular_values = np.linalg.svd(design_weighted, compute_uv=False)
+                if singular_values.size:
+                    smallest_singular_value = float(np.min(singular_values))
+            except np.linalg.LinAlgError:
+                pass
         normal = design_weighted.T.dot(design_weighted)
         condition_number = float(np.linalg.cond(normal))
         if (not np.isfinite(condition_number)) or condition_number > float(max_condition_number):
@@ -171,7 +179,7 @@ def _solve_weighted_least_squares(design, response, weights=None, max_condition_
         if (not np.isfinite(scale)) or scale < 1.0e-6:
             break
         normalized = np.abs(residual) / (1.5 * scale)
-        huber = np.where(normalized <= 1.0, 1.0, 1.0 / normalized)
+        huber = 1.0 / np.maximum(1.0, normalized)
         updated_weights = weight_valid * huber
         new_coefficients, new_condition_number, new_smallest_singular_value = _solve_once(updated_weights)
         if new_coefficients is None:
@@ -397,27 +405,27 @@ def _robust_weighted_location(values, weights):
 
 
 def _vertical_smooth(values, weights, window=3):
-    """Apply a short weighted vertical smoother to a 1-D profile."""
+    """Smooth observed levels while preserving gaps for optional interpolation."""
     values = np.asarray(values, dtype=np.float64).reshape(-1)
     weights = np.asarray(weights, dtype=np.float64).reshape(-1)
     if window <= 1:
         return values.copy()
     half_window = int(window) // 2
     smoothed = values.copy()
-    for index in range(values.size):
+    for index in np.flatnonzero(np.isfinite(values)):
         start = max(0, index - half_window)
         end = min(values.size, index + half_window + 1)
         smoothed[index] = _robust_weighted_location(values[start:end], weights[start:end])
     return smoothed
 
 
-def _interpolate_short_gaps(values, max_gap_bins=2):
+def _interpolate_short_gaps(values, max_gap_bins=2, *, heights=None):
     """Linearly fill short interior gaps of a one-dimensional profile."""
     values = np.asarray(values, dtype=np.float64).copy()
     finite = np.isfinite(values)
     if finite.sum() < 2:
         return values
-    index = np.arange(values.size, dtype=np.int32)
+    axis = np.arange(values.size) if heights is None else heights
     gap_start = None
     for idx in range(values.size):
         if not finite[idx] and gap_start is None:
@@ -427,7 +435,9 @@ def _interpolate_short_gaps(values, max_gap_bins=2):
             if gap_start > 0 and gap_length <= int(max_gap_bins):
                 left = gap_start - 1
                 right = idx
-                values[gap_start:right] = np.interp(index[gap_start:right], [left, right], [values[left], values[right]])
+                values[gap_start:right] = np.interp(
+                    axis[gap_start:right], [axis[left], axis[right]], [values[left], values[right]]
+                )
             gap_start = None
     return values
 
@@ -439,7 +449,9 @@ def _gate_heights_from_field(field):
     z_values = np.asarray(field["z"].values, dtype=np.float64)
     if z_values.ndim == 1:
         return z_values
-    return np.nanmean(z_values, axis=0)
+    valid = np.isfinite(z_values).sum(axis=0)
+    means = np.full(z_values.shape[1], np.nan, dtype=np.float64)
+    return np.divide(np.nansum(z_values, axis=0), valid, out=means, where=valid > 0)
 
 
 def _apply_range_limit(field, max_range_km=None):
@@ -1018,7 +1030,7 @@ def _build_wind_volume_attrs(
         "window_range": int(bin_num),
         "azimuth_step": int(azimuth_step),
         "range_step": int(range_step),
-        "max_range_km": None if max_range_km is None else float(max_range_km),
+        "max_range_km": np.nan if max_range_km is None else float(max_range_km),
         "horizontal_radius_m": float(horizontal_radius_m),
         "max_horizontal_radius_m": float(max_horizontal_radius_m),
         "horizontal_min_neighbors": int(horizontal_min_neighbors),
@@ -1038,26 +1050,9 @@ def _build_wind_volume_attrs(
     }
 
 
-def _extract_subset_dict(full_results, azimuth, elevation, range_values, x, y, z, azimuth_step, range_step):
-    """Subset full VVP arrays and coordinates according to output steps."""
-    azimuth_index = np.arange(0, azimuth.size, int(azimuth_step), dtype=np.int32)
-    range_index = np.arange(0, range_values.size, int(range_step), dtype=np.int32)
-    subset = {
-        "azimuth": azimuth[azimuth_index],
-        "elevation": elevation[azimuth_index],
-        "range": range_values[range_index],
-        "x": x[np.ix_(azimuth_index, range_index)],
-        "y": y[np.ix_(azimuth_index, range_index)],
-        "z": z[np.ix_(azimuth_index, range_index)],
-    }
-    for name, values in full_results.items():
-        subset[name] = values[np.ix_(azimuth_index, range_index)]
-    return subset
-
-
 def _run_vvp_worker(task):
     """Run one VVP retrieval task for wind-volume generation."""
-    full_results = _run_local_vvp(
+    subset = _run_local_vvp(
         task["azimuth"],
         task["elevation"],
         task["values"],
@@ -1069,18 +1064,16 @@ def _run_vvp_worker(task):
         min_azimuth_coverage_deg=task["min_azimuth_coverage_deg"],
         min_azimuth_sector_count=task["min_azimuth_sector_count"],
         max_condition_number=task["max_condition_number"],
+        azimuth_step=task["azimuth_step"],
+        range_step=task["range_step"],
     )
-    subset = _extract_subset_dict(
-        full_results,
-        task["azimuth"],
-        task["elevation"],
-        task["range"],
-        task["x"],
-        task["y"],
-        task["z"],
-        task["azimuth_step"],
-        task["range_step"],
-    )
+    rays = slice(None, None, task["azimuth_step"])
+    gates = slice(None, None, task["range_step"])
+    subset["azimuth"] = task["azimuth"][rays]
+    subset["elevation"] = task["elevation"][rays]
+    subset["range"] = task["range"][gates]
+    for key in ("x", "y", "z"):
+        subset[key] = task[key][rays, gates]
     subset["sweep"] = int(task["sweep"])
     subset["selected_field"] = task["selected_field"]
     subset["range_mode"] = task["range_mode"]
@@ -1600,6 +1593,11 @@ def retrieve_vad(
                 output[name][row_index, gate_index] = result[name]
             output["valid_count"][row_index, gate_index] = int(result["valid_count"])
 
+    if max_gate_count and not np.isfinite(output["height"]).any():
+        warnings.warn(
+            "VAD gate heights are unavailable. Supply station_alt in metres to obtain heights.",
+            UserWarning, stacklevel=2,
+        )
     dataset = xr.Dataset(
         data_vars={
             "u": (("sweep", "gate"), output["u"]),
@@ -1627,7 +1625,7 @@ def retrieve_vad(
             "range_mode": range_mode,
             "fillvalue": float(fillvalue),
             "gate_step": int(gate_step),
-            "max_range_km": None if max_range_km is None else float(max_range_km),
+            "max_range_km": np.nan if max_range_km is None else float(max_range_km),
             "velocity_field_used_by_sweep": json.dumps(
                 {str(sweep): name for sweep, name in velocity_field_by_sweep.items()},
                 sort_keys=True,
@@ -1704,7 +1702,12 @@ def retrieve_vwp(
 ):
     """
     Build a robust vertical wind profile product from VAD retrievals.
+
+    Vertical smoothing preserves empty levels. When enabled, interpolation
+    fills only interior gaps up to max_gap_bins, leaving sample counts at zero.
     """
+    if hasattr(prd, "_require_altitude"):
+        prd._require_altitude()
     generated_height_bins = height_bins is None
     vad = retrieve_vad(
         prd,
@@ -1735,6 +1738,8 @@ def retrieve_vwp(
         height_bins = np.asarray(height_bins, dtype=np.float64).reshape(-1)
         if height_bins.size < 2:
             raise ValueError("height_bins must contain at least two edges")
+        if not np.isfinite(height_bins).all() or np.any(np.diff(height_bins) <= 0):
+            raise ValueError("height_bins must be finite and strictly increasing")
     height_center = 0.5 * (height_bins[:-1] + height_bins[1:])
 
     u_values = np.asarray(vad["u"].values, dtype=np.float64).reshape(-1)
@@ -1778,8 +1783,9 @@ def retrieve_vwp(
         profile_u = _vertical_smooth(profile_u, np.maximum(profile_weight, 1.0e-12), window=int(vertical_smoothing_bins))
         profile_v = _vertical_smooth(profile_v, np.maximum(profile_weight, 1.0e-12), window=int(vertical_smoothing_bins))
     if interpolate_gaps:
-        profile_u = _interpolate_short_gaps(profile_u, max_gap_bins=max_gap_bins)
-        profile_v = _interpolate_short_gaps(profile_v, max_gap_bins=max_gap_bins)
+        heights = None if generated_height_bins else height_center
+        profile_u = _interpolate_short_gaps(profile_u, max_gap_bins=max_gap_bins, heights=heights)
+        profile_v = _interpolate_short_gaps(profile_v, max_gap_bins=max_gap_bins, heights=heights)
 
     wind_speed = np.hypot(profile_u, profile_v)
     wind_direction = _wind_direction_from_uv(profile_u, profile_v)
@@ -1862,8 +1868,13 @@ def _run_local_vvp(
     min_azimuth_coverage_deg=0.0,
     min_azimuth_sector_count=2,
     max_condition_number=1.0e9,
+    azimuth_step=1,
+    range_step=1,
 ):
-    """Run the local moving-window VVP retrieval on one sweep array."""
+    """Fit only the requested centers, always using full-resolution windows."""
+    azimuth_step, range_step = int(azimuth_step), int(range_step)
+    if azimuth_step <= 0 or range_step <= 0:
+        raise ValueError("azimuth_step and range_step must be positive integers")
     if az_num % 2 != 1:
         raise ValueError("az_num must be odd")
     if bin_num % 2 != 1:
@@ -1887,21 +1898,24 @@ def _run_local_vvp(
     padded_elevation = np.pad(elevation, (half_az, half_az), mode="wrap")
     window_weights = _vvp_window_weights(az_num, bin_num)
 
+    ray_centers = range(0, naz, azimuth_step)
+    gate_centers = range(0, nrange, range_step)
+    shape = (len(ray_centers), len(gate_centers))
     outputs = {
-        "u": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "v": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "wind_speed": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "wind_direction": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "radial_offset": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "fit_rmse": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "condition_number": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "valid_fraction": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "azimuth_coverage_deg": np.full((naz, nrange), np.nan, dtype=np.float64),
-        "azimuth_sector_count": np.zeros((naz, nrange), dtype=np.int32),
-        "valid_count": np.zeros((naz, nrange), dtype=np.int32),
+        "u": np.full(shape, np.nan, dtype=np.float64),
+        "v": np.full(shape, np.nan, dtype=np.float64),
+        "wind_speed": np.full(shape, np.nan, dtype=np.float64),
+        "wind_direction": np.full(shape, np.nan, dtype=np.float64),
+        "radial_offset": np.full(shape, np.nan, dtype=np.float64),
+        "fit_rmse": np.full(shape, np.nan, dtype=np.float64),
+        "condition_number": np.full(shape, np.nan, dtype=np.float64),
+        "valid_fraction": np.full(shape, np.nan, dtype=np.float64),
+        "azimuth_coverage_deg": np.full(shape, np.nan, dtype=np.float64),
+        "azimuth_sector_count": np.zeros(shape, dtype=np.int32),
+        "valid_count": np.zeros(shape, dtype=np.int32),
     }
 
-    for az_index in range(naz):
+    for i, az_index in enumerate(ray_centers):
         az_slice = slice(az_index, az_index + az_num)
         az_window = padded_azimuth[az_slice]
         el_window = padded_elevation[az_slice]
@@ -1909,17 +1923,23 @@ def _run_local_vvp(
             min_azimuth_sector_count,
             az_window,
         )
-        for range_index in range(half_bin, nrange - half_bin):
+        design = None
+        for j, range_index in enumerate(gate_centers):
+            # Keep boundary gates in the output at their original positions.
+            if range_index < half_bin or range_index >= nrange - half_bin:
+                continue
             window = padded_velocity[az_slice, range_index - half_bin : range_index + half_bin + 1]
             valid = np.isfinite(window)
             valid_count = int(valid.sum())
             valid_fraction = float(valid_count / window.size)
-            azimuth_coverage = _azimuth_coverage_deg(np.repeat(az_window, bin_num)[valid.reshape(-1)])
-            azimuth_sector_count = _azimuth_sector_count(np.repeat(az_window, bin_num)[valid.reshape(-1)])
-            outputs["valid_count"][az_index, range_index] = valid_count
-            outputs["valid_fraction"][az_index, range_index] = valid_fraction
-            outputs["azimuth_coverage_deg"][az_index, range_index] = azimuth_coverage
-            outputs["azimuth_sector_count"][az_index, range_index] = azimuth_sector_count
+            # Coverage depends on which rays contribute, not their gate counts.
+            contributing = az_window[valid.any(axis=1)]
+            azimuth_coverage = _azimuth_coverage_deg(contributing)
+            azimuth_sector_count = _azimuth_sector_count(contributing)
+            outputs["valid_count"][i, j] = valid_count
+            outputs["valid_fraction"][i, j] = valid_fraction
+            outputs["azimuth_coverage_deg"][i, j] = azimuth_coverage
+            outputs["azimuth_sector_count"][i, j] = azimuth_sector_count
             if (
                 valid_count < int(min_valid_count)
                 or valid_fraction < float(min_valid_fraction)
@@ -1928,26 +1948,28 @@ def _run_local_vvp(
             ):
                 continue
 
-            design = _design_matrix(np.repeat(az_window, bin_num), np.repeat(el_window, bin_num))
+            if design is None:
+                design = _design_matrix(np.repeat(az_window, bin_num), np.repeat(el_window, bin_num))
             fit = _solve_weighted_least_squares(
                 design,
                 window.reshape(-1),
                 weights=window_weights.reshape(-1),
                 max_condition_number=max_condition_number,
+                report_singular_value=False,
             )
             if fit is None or fit["coefficients"] is None:
                 if fit is not None:
-                    outputs["condition_number"][az_index, range_index] = fit["condition_number"]
+                    outputs["condition_number"][i, j] = fit["condition_number"]
                 continue
             u = float(fit["coefficients"][0])
             v = float(fit["coefficients"][1])
-            outputs["u"][az_index, range_index] = u
-            outputs["v"][az_index, range_index] = v
-            outputs["wind_speed"][az_index, range_index] = float(np.hypot(u, v))
-            outputs["wind_direction"][az_index, range_index] = float(_wind_direction_from_uv(u, v))
-            outputs["radial_offset"][az_index, range_index] = float(fit["coefficients"][2])
-            outputs["fit_rmse"][az_index, range_index] = float(fit["rmse"])
-            outputs["condition_number"][az_index, range_index] = float(fit["condition_number"])
+            outputs["u"][i, j] = u
+            outputs["v"][i, j] = v
+            outputs["wind_speed"][i, j] = float(np.hypot(u, v))
+            outputs["wind_direction"][i, j] = float(_wind_direction_from_uv(u, v))
+            outputs["radial_offset"][i, j] = float(fit["coefficients"][2])
+            outputs["fit_rmse"][i, j] = float(fit["rmse"])
+            outputs["condition_number"][i, j] = float(fit["condition_number"])
     return outputs
 
 
@@ -1981,7 +2003,8 @@ def retrieve_vvp(
     Single-sweep VVP becomes ill-conditioned when the azimuth window is too
     narrow. The default ``az_num=91`` is intentionally wider than a cosmetic
     smoothing window so that the horizontal-wind fit remains stable on real
-    radar PPIs.
+    radar PPIs. The output steps select window centers starting at index
+    zero. Each fit still uses the original rays and gates in its window.
     """
     if azimuth_step <= 0 or range_step <= 0:
         raise ValueError("azimuth_step and range_step must be positive integers")
@@ -1989,7 +2012,7 @@ def retrieve_vvp(
     selected_field = _resolve_velocity_field_name(prd, sweep=sweep, field_name=field_name)
     field = prd.get_sweep_field(sweep, selected_field, range_mode=range_mode, sort_by_azimuth=True)
     field = _apply_range_limit(field, max_range_km=max_range_km)
-    full_results = _run_local_vvp(
+    results = _run_local_vvp(
         np.asarray(field.azimuth.values, dtype=np.float64),
         np.asarray(field.elevation.values, dtype=np.float64),
         np.asarray(field.values, dtype=np.float64),
@@ -2001,14 +2024,15 @@ def retrieve_vvp(
         min_azimuth_coverage_deg=min_azimuth_coverage_deg,
         min_azimuth_sector_count=min_azimuth_sector_count,
         max_condition_number=max_condition_number,
+        azimuth_step=azimuth_step,
+        range_step=range_step,
     )
     azimuth_index = np.arange(0, field.sizes["azimuth"], int(azimuth_step), dtype=np.int32)
     range_index = np.arange(0, field.sizes["range"], int(range_step), dtype=np.int32)
     subset = field.isel(azimuth=azimuth_index, range=range_index)
-
     dataset = xr.Dataset(coords=subset.coords)
-    for name, values in full_results.items():
-        dataset[name] = (subset.dims, values[np.ix_(azimuth_index, range_index)])
+    for name, values in results.items():
+        dataset[name] = (subset.dims, values)
     dataset.attrs.update(
         {
             "method": "VVP",
@@ -2020,7 +2044,7 @@ def retrieve_vvp(
             "window_range": int(bin_num),
             "azimuth_step": int(azimuth_step),
             "range_step": int(range_step),
-            "max_range_km": None if max_range_km is None else float(max_range_km),
+            "max_range_km": np.nan if max_range_km is None else float(max_range_km),
             "min_azimuth_sector_count": int(min_azimuth_sector_count),
             "assumptions": (
                 "Uniform horizontal wind within each local moving window; "
@@ -2105,6 +2129,8 @@ def retrieve_wind_volume_xy(
     grid point. This is a single-radar ``u/v`` wind-volume product derived
     from local VVP retrievals and fixed-height reconstruction.
     """
+    if hasattr(prd, "_require_altitude"):
+        prd._require_altitude()
     x_axis = _as_1d_float(XRange)
     y_axis = _as_1d_float(YRange)
     if x_axis.size == 0 or y_axis.size == 0:

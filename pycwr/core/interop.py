@@ -338,21 +338,42 @@ def _resolve_range_index(common_range, field_range):
     return indices.astype(np.intp)
 
 
+def _shared_range(vectors):
+    """Extend the finest grid to include coarser, more distant observations.
+
+    A shared grid only stores observed gates. _resolve_range_index verifies
+    exact placement and gaps stay masked. No scientific data are interpolated.
+    """
+    vectors = [np.asarray(v, dtype=np.float32) for v in vectors if len(v)]
+    if not vectors:
+        raise ValueError("No exportable range gates were found in the PRD volume.")
+    best = max(vectors, key=len)
+    first = min(float(v[0]) for v in vectors)
+    last = max(float(v[-1]) for v in vectors)
+    if best.size < 2:
+        return best
+    step = min(float(v[1] - v[0]) for v in vectors if len(v) > 1)
+    if first == best[0] and last == best[-1] and step == best[1] - best[0]:
+        return best
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("Expected increasing range gates.")
+    count = int(round((last - first) / step)) + 1
+    if count > max(len(best), 65536):
+        raise ValueError("The native range grids are too different. Use range_mode='aligned'.")
+    return (first + np.arange(count, dtype=np.float64) * step).astype(np.float32)
+
+
 def _resolve_common_range(prd, field_names, range_mode):
     """Return a shared range vector suitable for Py-ART-style export."""
-    best_range = None
+    vectors = []
     for sweep in prd.scan_info.sweep.values:
         for field_name in field_names:
             source_name = _resolve_export_source_field(prd, int(sweep), field_name, range_mode=range_mode)
             if source_name is None:
                 continue
             field = prd.get_sweep_field(sweep, source_name, range_mode=range_mode)
-            candidate = np.asarray(field.range.values, dtype=np.float32)
-            if best_range is None or candidate.size > best_range.size:
-                best_range = candidate
-    if best_range is None:
-        raise ValueError("No exportable fields were found in the PRD volume.")
-    return best_range
+            vectors.append(field.range.values)
+    return _shared_range(vectors)
 
 
 def _default_scan_metadata(prd):
@@ -495,7 +516,12 @@ def build_radar_from_prd(prd, range_mode=None, field_names=None, radar_class=Non
     fill_value = get_fillvalue()
     for field_name in field_names:
         target_name = _canonical_field_name(field_name)
-        field_metadata = _moment_attrs(get_metadata(target_name), field_buffers[target_name])
+        moment_metadata = get_metadata(target_name)
+        if "units" not in moment_metadata and target_name in DEFAULT_METADATA:
+            units = DEFAULT_METADATA[target_name].get("units")
+            if units:
+                moment_metadata["units"] = units
+        field_metadata = _moment_attrs(moment_metadata, field_buffers[target_name])
         field_metadata["data"] = np.ma.masked_array(
             field_buffers[target_name],
             mask=np.isnan(field_buffers[target_name]),
@@ -564,6 +590,14 @@ def export_pyart_radar(
     )
 
 
+def _encode_datetime(variable):
+    """CF time metadata belongs in encoding when xarray serializes datetime64."""
+    if np.issubdtype(variable.dtype, np.datetime64):
+        for key in ("units", "calendar"):
+            if key in variable.attrs:
+                variable.encoding[key] = variable.attrs.pop(key)
+
+
 def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
     """Build sweep-level xarray datasets for xradar-style workflows."""
     field_names = _normalize_prd_field_names(prd, field_names)
@@ -587,7 +621,7 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
         else:
             fallback_name = next(iter(prd.fields[sweep].data_vars))
             reference_field = prd.get_sweep_field(sweep, fallback_name, range_mode=range_mode)
-        common_range = np.asarray(reference_field.range.values, dtype=np.float32)
+        common_range = _shared_range(field.range.values for field in candidate_fields or [reference_field])
         (
             range_attrs,
             time_attrs,
@@ -629,7 +663,7 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
         dataset["range"].attrs = range_attrs
         dataset["frequency"].attrs = {"standard_name": "", "units": "s-1"}
         for field_name, field in zip(active_field_names, candidate_fields):
-            field_data = np.full(reference_field.shape, np.nan, dtype=np.float32)
+            field_data = np.full((field.shape[0], common_range.size), np.nan, dtype=np.float32)
             range_index = _resolve_range_index(common_range, field.range.values)
             field_data[:, range_index] = np.asarray(field.values, dtype=np.float32)
             dataset[_xradar_field_name(field_name)] = xr.DataArray(
@@ -650,12 +684,8 @@ def build_xradar_sweep_datasets(prd, range_mode=None, field_names=None):
             dataset[name] = xr.DataArray(
                 float(prd.scan_info[name].values[sweep]), attrs=copy.deepcopy(DEFAULT_METADATA[name])
             )
+        _encode_datetime(dataset.variables["time"])
         if np.issubdtype(dataset["time"].dtype, np.datetime64):
-            # xarray owns CF time units/calendar during datetime serialization.
-            # Keeping these keys in attrs causes to_netcdf() to fail.
-            for key in ("units", "calendar"):
-                if key in dataset["time"].attrs:
-                    dataset["time"].encoding[key] = dataset["time"].attrs.pop(key)
             dataset["time"].encoding["dtype"] = np.float64
         datasets["sweep_%d" % sweep] = dataset
     return datasets

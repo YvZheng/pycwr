@@ -44,7 +44,7 @@
         <div class="topbar-actions">
             <button id="section-toggle-button" class="toolbar-button" type="button">Section</button>
             <button id="scan-button" class="toolbar-button" type="button">Refresh</button>
-            <a id="save-link" class="save-link toolbar-button" href="#" download="pycwr-view.png">Export PNG</a>
+            <a id="save-link" class="save-link toolbar-button" download="pycwr-view.png">Export PNG</a>
         </div>
     </header>
 
@@ -76,7 +76,7 @@
                         <span>Search</span>
                         <input id="station-search" type="text" spellcheck="false" placeholder="Station ID">
                     </label>
-                    <select id="station-list" size="12"></select>
+                    <select id="station-list" size="6" aria-label="Station"></select>
                 </section>
 
                 <section class="panel-card">
@@ -94,6 +94,35 @@
                     </div>
                 </section>
 
+                <section class="panel-card">
+                    <h3>Radar colors</h3>
+                    <span class="subtle">QX/T 836–2026 · Velocity is gray from −1 to +1 m/s.</span>
+                    <label class="input-group" for="reflectivity-mode">
+                        <span>Reflectivity mode</span>
+                        <select id="reflectivity-mode">
+                            <option value="auto">Auto</option>
+                            <option value="precipitation">Precipitation (≥5 dBZ)</option>
+                            <option value="clear_air">Clear air (≥−32 dBZ)</option>
+                        </select>
+                    </label>
+                    <div class="compact-grid">
+                        {% for id, label in [('missing-color', 'Missing data'), ('under-color', 'Below threshold')] %}
+                        <label class="input-group" for="{{ id }}">
+                            <span>{{ label }}</span>
+                            <select id="{{ id }}">
+                                <option value="white">White</option>
+                                <option value="black">Black</option>
+                                <option value="transparent">Transparent</option>
+                            </select>
+                        </label>
+                        {% endfor %}
+                    </div>
+                    <label class="toggle-chip" for="hide-folded">
+                        <input id="hide-folded" type="checkbox">
+                        <span>Hide range folding (RF)</span>
+                    </label>
+                </section>
+
                 <details class="panel-details">
                     <summary>Metadata</summary>
                     <dl id="metadata-list" class="metadata-list"></dl>
@@ -108,10 +137,13 @@
                         <h2 id="viewer-title">No file selected</h2>
                         <p id="viewer-subtitle" class="subtle">Select a station and a timeline frame to load radar data.</p>
                     </div>
+                    <span id="folded-legend" class="subtle" hidden>Range folded (RF)</span>
                 </div>
 
                 <div class="image-stage">
                     <canvas id="plot-canvas"></canvas>
+                </div>
+                <div class="viewer-tools">
                     <div class="canvas-hud">
                         <span id="canvas-hint">Wheel zoom | Drag pan | Double-click reset</span>
                     </div>
@@ -164,7 +196,7 @@
                             <button id="section-pick-again-button" type="button">Pick Again</button>
                             <button id="section-render-button" type="button">Render Section</button>
                             <button id="section-clear-button" type="button">Clear</button>
-                            <a id="section-save-link" class="save-link" href="#" download="pycwr-section.png">Export Section</a>
+                            <a id="section-save-link" class="save-link" download="pycwr-section.png">Export Section</a>
                         </div>
                     </section>
 
@@ -200,7 +232,7 @@
         <div class="timeline-track">
             <div id="timeline-list" class="timeline-list"></div>
         </div>
-        <p id="status-line" class="status-line">Ready.</p>
+        <p id="status-line" class="status-line" role="status">Ready.</p>
     </footer>
 </main>
 

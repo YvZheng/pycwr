@@ -84,11 +84,23 @@ def _antenna_vectors_to_cartesian_impl(
     cos_e = cos_e[:, np.newaxis]
 
     R = resolve_effective_earth_radius(effective_earth_radius)
+    # A PPI often contains hundreds of rays at just a few encoded elevations.
+    # Compute the range-dependent part once per distinct angle, without binning.
+    inverse = None
+    if (r.size >= 64 and elevations.ndim == 1 and elevations.size >= 64
+            and np.ndim(h) == 0 and np.isfinite(elevations).all()):
+        _, positions, indices = np.unique(elevations, return_index=True, return_inverse=True)
+        if positions.size * 2 < elevations.size:
+            sin_e, cos_e = sin_e[positions], cos_e[positions]
+            inverse = indices.reshape(-1)
     radial = r * cos_e
     gate_radius = np.sqrt(radial * radial + (R + h + r * sin_e) ** 2)
     z = gate_radius - R
     arc_arg = np.clip(radial / gate_radius, -1.0, 1.0)
     s = R * np.arcsin(arc_arg)
+    if inverse is not None:
+        z = z[inverse]
+        s = s[inverse]
     x = s * sin_a
     y = s * cos_a
     return x, y, z
@@ -898,6 +910,9 @@ def cartesian_to_geographic_aeqd(x, y, lon_0, lat_0, R=6370997.):
             or np.ndim(lon_0) or np.ndim(lat_0) or np.ndim(R)):
         return project(x, y)
 
+    if (x.dtype == y.dtype == np.float64 and np.asarray(sin_lat_0).dtype == np.float64
+            and np.asarray(lon_0_rad).dtype == np.float64 and np.asarray(R).dtype == np.float64):
+        return _project_gates(x, y, lon_0_rad, lat_0_rad, sin_lat_0, cos_lat_0, R)
     rows = max(1, 16384 // x.shape[1])
     for start in range(0, x.shape[0], rows):
         block = slice(start, start + rows)
@@ -906,4 +921,48 @@ def cartesian_to_geographic_aeqd(x, y, lon_0, lat_0, R=6370997.):
             longitude = np.empty(x.shape, dtype=lon.dtype)
             latitude = np.empty(x.shape, dtype=lat.dtype)
         longitude[block], latitude[block] = lon, lat
+    return longitude, latitude
+
+
+def _project_gates(x, y, lon0, lat0, sin_lat, cos_lat, radius):
+    """Evaluate the same AEQD equations with bounded scratch space per sweep."""
+    longitude = np.empty_like(x)
+    latitude = np.empty_like(y)
+    degrees_per_radian = 180.0 / np.pi
+    rows = max(1, 65536 // x.shape[1])
+    scratch = np.empty((3, min(rows, len(x)), x.shape[1]), dtype=x.dtype)
+    for start in range(0, len(x), rows):
+        part = slice(start, start + rows)
+        xx, yy = x[part], y[part]
+        lon, lat = longitude[part], latitude[part]
+        rho, sin_c, cos_c = scratch[:, :len(xx)]
+        np.hypot(xx, yy, out=rho)
+        np.divide(rho, radius, out=lon)
+        np.cos(lon, out=cos_c)
+        np.sin(lon, out=sin_c)
+
+        np.multiply(yy, sin_c, out=lat)
+        lat *= cos_lat
+        with np.errstate(invalid="ignore", divide="ignore"):
+            lat /= rho
+        np.multiply(cos_c, sin_lat, out=lon)
+        lat += lon
+        np.clip(lat, -1.0, 1.0, out=lat)
+        np.arcsin(lat, out=lat)
+        np.copyto(lat, lat0, where=rho == 0)
+        lat *= degrees_per_radian
+
+        np.multiply(yy, sin_lat, out=lon)
+        lon *= sin_c
+        rho *= cos_lat
+        rho *= cos_c
+        rho -= lon
+        np.multiply(xx, sin_c, out=lon)
+        np.arctan2(lon, rho, out=lon)
+        lon += lon0
+        lon *= degrees_per_radian
+        lon += 180.0
+        if np.any(lon >= 360.0) or np.any(lon < 0):
+            lon %= 360.0
+        lon -= 180.0
     return longitude, latitude

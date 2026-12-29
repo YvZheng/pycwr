@@ -1,7 +1,11 @@
 import unittest
-from pathlib import Path
 
 import numpy as np
+
+if __spec__ and __spec__.parent:
+    from ._archive_samples import require_archive
+else:
+    from _archive_samples import require_archive
 
 
 WSR98D_BASELINES = {
@@ -65,70 +69,45 @@ SAB_BASELINES = {
 }
 
 
+def _check_volume(case, sample, expected):
+    from pycwr.io import read_auto
+
+    prd = read_auto(str(sample))
+    field0 = prd.fields[0]
+
+    case.assertEqual(int(prd.nrays), expected["nrays"])
+    case.assertEqual(int(prd.nsweeps), expected["nsweeps"])
+    case.assertEqual(field0["dBZ"].shape, expected["shape"])
+    np.testing.assert_allclose(
+        prd.scan_info.fixed_angle.values[:5],
+        expected["fixed_angle_head"],
+        rtol=0.0,
+        atol=1e-6,
+    )
+
+    for field_name in ("dBZ", "V"):
+        arr = field0[field_name].values
+        field_expected = expected[field_name]
+        case.assertAlmostEqual(float(np.nanmin(arr)), field_expected["nanmin"])
+        case.assertAlmostEqual(float(np.nanmax(arr)), field_expected["nanmax"])
+        case.assertAlmostEqual(float(np.nanmean(arr)), field_expected["nanmean"])
+        case.assertEqual(int(np.isnan(arr).sum()), field_expected["nancount"])
+
+
 class WSR98DRegressionTests(unittest.TestCase):
     def test_wsr98d_sample_regressions(self):
-        from pycwr.io import read_auto
-
-        root = Path(__file__).resolve().parents[2]
         for filename, expected in WSR98D_BASELINES.items():
-            sample = root / expected["station"] / filename
-            if not sample.exists():
-                self.skipTest(f"sample radar file is not available: {sample}")
-
+            sample = require_archive(expected["station"], filename)
             with self.subTest(sample=filename):
-                prd = read_auto(str(sample))
-                field0 = prd.fields[0]
-
-                self.assertEqual(int(prd.nrays), expected["nrays"])
-                self.assertEqual(int(prd.nsweeps), expected["nsweeps"])
-                self.assertEqual(field0["dBZ"].shape, expected["shape"])
-                np.testing.assert_allclose(
-                    prd.scan_info.fixed_angle.values[:5],
-                    expected["fixed_angle_head"],
-                    rtol=0.0,
-                    atol=1e-6,
-                )
-
-                for field_name in ("dBZ", "V"):
-                    arr = field0[field_name].values
-                    field_expected = expected[field_name]
-                    self.assertAlmostEqual(float(np.nanmin(arr)), field_expected["nanmin"])
-                    self.assertAlmostEqual(float(np.nanmax(arr)), field_expected["nanmax"])
-                    self.assertAlmostEqual(float(np.nanmean(arr)), field_expected["nanmean"])
-                    self.assertEqual(int(np.isnan(arr).sum()), field_expected["nancount"])
+                _check_volume(self, sample, expected)
 
 
 class SABRegressionTests(unittest.TestCase):
     def test_sab_sample_regressions(self):
-        from pycwr.io import read_auto
-
-        root = Path(__file__).resolve().parents[2]
         for filename, expected in SAB_BASELINES.items():
-            sample = root.joinpath(*expected["station_dir"], filename)
-            if not sample.exists():
-                self.skipTest(f"sample radar file is not available: {sample}")
-
+            sample = require_archive(*expected["station_dir"], filename)
             with self.subTest(sample=filename):
-                prd = read_auto(str(sample))
-                field0 = prd.fields[0]
-
-                self.assertEqual(int(prd.nrays), expected["nrays"])
-                self.assertEqual(int(prd.nsweeps), expected["nsweeps"])
-                self.assertEqual(field0["dBZ"].shape, expected["shape"])
-                np.testing.assert_allclose(
-                    prd.scan_info.fixed_angle.values[:5],
-                    expected["fixed_angle_head"],
-                    rtol=0.0,
-                    atol=1e-6,
-                )
-
-                for field_name in ("dBZ", "V"):
-                    arr = field0[field_name].values
-                    field_expected = expected[field_name]
-                    self.assertAlmostEqual(float(np.nanmin(arr)), field_expected["nanmin"])
-                    self.assertAlmostEqual(float(np.nanmax(arr)), field_expected["nanmax"])
-                    self.assertAlmostEqual(float(np.nanmean(arr)), field_expected["nanmean"])
-                    self.assertEqual(int(np.isnan(arr).sum()), field_expected["nancount"])
+                _check_volume(self, sample, expected)
 
 
 if __name__ == "__main__":

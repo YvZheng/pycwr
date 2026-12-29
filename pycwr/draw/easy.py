@@ -4,7 +4,11 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 from .RadarPlot import Graph, GraphMap
-from ._plot_core import ccrs, default_sweep_title, plot_vertical_section, resolve_field_data, resolve_field_style
+from ._plot_core import (
+    color_options, section_source_sweep,
+    ccrs, default_section_title, default_sweep_title as default_sweep_title,
+    plot_vertical_section, resolve_field_data, resolve_field_style,
+)
 
 
 @dataclass
@@ -14,11 +18,11 @@ class EasyPlotResult:
     artist: object
 
 
-def _finalize_plot(fig, ax, artist, show=False, save=None, dpi=150):
+def _finalize_plot(fig, ax, artist, show=False, save=None, dpi=150, transparent=None):
     if save is not None:
         save_path = Path(save)
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
+        fig.savefig(save_path, dpi=dpi, bbox_inches="tight", transparent=transparent)
     if show:
         plt.show()
     return EasyPlotResult(fig=fig, ax=ax, artist=artist)
@@ -49,12 +53,22 @@ def plot_ppi(
     show=False,
     save=None,
     title=None,
+    *,
+    transparent=None,
     **kwargs
 ):
-    """Beginner-friendly Cartesian PPI plot."""
+    """Draw a Cartesian PPI with discrete radar colours.
+
+    Missing and low-signal gates default to white. Set missing_color
+    and under_color independently, e.g. to "transparent" or "black". Use
+    reflectivity_mode="clear_air" for weak echoes. Set transparent=True
+    for a transparent figure background when saving.
+    """
+    if hasattr(radar, "_require_altitude"):
+        radar._require_altitude()
     fig, ax = _new_cartesian_axes(ax=ax, figsize=figsize)
     artist = Graph(radar).plot_ppi(ax, sweep, field, title=title, **kwargs)
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_ppi_map(
@@ -68,14 +82,19 @@ def plot_ppi_map(
     show=False,
     save=None,
     title=None,
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly mapped PPI plot."""
+    from ..io.util import _require_site_coordinates
+
+    _require_site_coordinates(radar)
     fig, ax = _new_map_axes(ax=ax, figsize=figsize, projection=projection)
     transform = data_crs or (ccrs.PlateCarree() if ccrs is not None else None)
     GraphMap(radar, transform).plot_ppi_map(ax, sweep, field, title=title, **kwargs)
     artist = getattr(ax, "pycwr_last_mappable", None)
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_section(
@@ -89,6 +108,8 @@ def plot_section(
     save=None,
     title=None,
     point_units="km",
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly vertical section plot using Cartesian start/end points."""
@@ -102,7 +123,7 @@ def plot_section(
         point_units=point_units,
         **kwargs
     )
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_section_lonlat(
@@ -115,6 +136,8 @@ def plot_section_lonlat(
     show=False,
     save=None,
     title=None,
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly vertical section plot using lon/lat endpoints."""
@@ -127,7 +150,7 @@ def plot_section_lonlat(
         title=title,
         **kwargs
     )
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_rhi(
@@ -140,6 +163,8 @@ def plot_rhi(
     save=None,
     title=None,
     range_mode=None,
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly RHI-style vertical plot at a target azimuth."""
@@ -155,11 +180,12 @@ def plot_rhi(
     continuously = kwargs.pop("continuously", False)
     height_km = kwargs.pop("height_km", None)
     labels = kwargs.pop("labels", None)
-    field_data, field_key = resolve_field_data(radar, 0, field, range_mode=range_mode)
-    section = radar.extract_rhi(azimuth=azimuth, field_name=field_key, range_mode=range_mode)
+    section = radar.extract_rhi(azimuth=azimuth, field_name=field, range_mode=range_mode)
+    sweep = section_source_sweep(section)
+    field_data, field_key = resolve_field_data(radar, sweep, section.attrs["field_name"], range_mode=range_mode)
     style = resolve_field_style(
         radar,
-        0,
+        sweep,
         field_key,
         field_data,
         value_range=min_max,
@@ -171,6 +197,7 @@ def plot_rhi(
         colorbar_ticks=cbar_ticks,
         colorbar_ticklabels=cbar_ticklabels,
         colorbar_label=clabel,
+        **color_options(kwargs),
     )
     artist = plot_vertical_section(
         ax,
@@ -180,11 +207,11 @@ def plot_rhi(
         style,
         fig=fig,
         height_km=height_km,
-        title=title or default_sweep_title(radar, 0),
+        title=default_section_title(radar, section) if title is None else title,
         labels=labels,
         **kwargs
     )
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_wind_profile(
@@ -194,6 +221,8 @@ def plot_wind_profile(
     show=False,
     save=None,
     title=None,
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly vertical wind profile plot."""
@@ -202,7 +231,7 @@ def plot_wind_profile(
         artist = Graph(radar_or_profile).plot_wind_profile(ax, title=title, **kwargs)
     else:
         artist = Graph(None).plot_wind_profile(ax, profile=radar_or_profile, title=title, **kwargs)
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot_vvp(
@@ -213,6 +242,8 @@ def plot_vvp(
     show=False,
     save=None,
     title=None,
+    *,
+    transparent=None,
     **kwargs
 ):
     """Beginner-friendly local VVP wind-field plot."""
@@ -221,7 +252,7 @@ def plot_vvp(
         artist = Graph(radar_or_retrieval).plot_vvp(ax, sweep=sweep, title=title, **kwargs)
     else:
         artist = Graph(None).plot_vvp(ax, sweep=sweep, retrieval=radar_or_retrieval, title=title, **kwargs)
-    return _finalize_plot(fig, ax, artist, show=show, save=save)
+    return _finalize_plot(fig, ax, artist, show=show, save=save, transparent=transparent)
 
 
 def plot(

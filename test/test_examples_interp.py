@@ -709,11 +709,13 @@ class RadarInterpWorkflowTests(unittest.TestCase):
 
         cmap, norm = _build_reference_cr_colormap()
 
-        self.assertEqual(len(_REFERENCE_CR_COLORS), 14)
-        self.assertTrue(np.allclose(_REFERENCE_CR_BOUNDS, np.arange(-5.0, 70.0, 5.0)))
-        self.assertEqual(cmap.N, 14)
-        self.assertEqual(int(norm.boundaries[0]), -5)
-        self.assertEqual(int(norm.boundaries[-1]), 65)
+        self.assertEqual(len(_REFERENCE_CR_COLORS), 15)
+        np.testing.assert_equal(_REFERENCE_CR_BOUNDS, np.arange(5., 81., 5.))
+        self.assertEqual(cmap.N, 15)
+        np.testing.assert_equal(norm.boundaries, _REFERENCE_CR_BOUNDS)
+        np.testing.assert_equal(cmap(norm([4., 5., 75., 99.]), bytes=True),
+                                [[255, 255, 255, 255], [156, 156, 156, 255],
+                                 [231, 0, 255, 255], [231, 0, 255, 255]])
 
     def test_plot_reference_cr_field_outputs_reference_canvas(self):
         from datetime import datetime
@@ -736,6 +738,13 @@ class RadarInterpWorkflowTests(unittest.TestCase):
 
             with Image.open(written) as img:
                 self.assertEqual(img.size, (920, 790))
+                self.assertEqual(img.getpixel((0, 0))[3], 255)
+            written = _plot_reference_cr_field(
+                np.array([120.]), np.array([30.]), np.array([[12.]]),
+                datetime.fromisoformat("2026-03-17T07:00:00"), output_path, transparent=True,
+            )
+            with Image.open(written) as img:
+                self.assertEqual(img.getpixel((0, 0))[3], 0)
 
     def test_compose_network_volume_quality_weighted_prefers_higher_quality(self):
         from pycwr.interp.RadarInterp import compose_network_volume

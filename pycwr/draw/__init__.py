@@ -9,6 +9,9 @@ _LAZY_MODULES = {
     "easy": "easy",
 }
 _LAZY_SYMBOLS = {
+    "get_color_scale": ("colors", "get_color_scale"),
+    "ColorScale": ("colors", "ColorScale"),
+    "MapOptions": ("RadarPlot", "MapOptions"),
     "Graph": ("RadarPlot", "Graph"),
     "GraphMap": ("RadarPlot", "GraphMap"),
     "RadarDisplay": ("RadarPlot", "RadarDisplay"),
@@ -33,7 +36,15 @@ __all__ = [
 
 def _ensure_colormap_loaded():
     if "colormap" not in globals():
-        globals()["colormap"] = import_module(".colormap", __name__)
+        try:
+            globals()["colormap"] = import_module(".colormap", __name__)
+        except ModuleNotFoundError as exc:
+            if exc.name != "matplotlib":
+                raise
+            raise ModuleNotFoundError(
+                "Plotting requires matplotlib. Install it with python -m pip install matplotlib "
+                "or use pycwr[full] for maps and the viewer.", name="matplotlib"
+            ) from exc
     return globals()["colormap"]
 
 

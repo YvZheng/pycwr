@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 import numpy as np
 from .BaseDataProtocol.CCProtocol import dtype_cc
-from .util import _prepare_for_read, _read_all, _read_exact, _unpack_from_buf, make_time_unit_str, get_radar_sitename, date2num
+from .util import (
+    _prepare_for_read, _read_all, _read_exact, _reader_stream, _unpack_from_buf,
+    date2num, get_radar_sitename, make_time_unit_str,
+)
 import datetime
 import pandas as pd
 from ..core.NRadar import PRD
@@ -25,13 +28,11 @@ class CCBaseData(object):
         self.station_lat = station_lat
         self.station_alt = station_alt
         self.fid = _prepare_for_read(self.filename)
-        try:
+        with _reader_stream(self.filename, self.fid):
             buf_header = _read_exact(self.fid, dtype_cc.BaseDataHeaderSize, "CC header")
             self.header = self._parse_BaseDataHeader(buf_header)
             self._radial_buf = self._check_cc_basedata()
             self.radial = self._parse_radial()
-        finally:
-            self.fid.close()
 
     def _check_cc_basedata(self):
         """Check that the radial payload length matches the header metadata."""

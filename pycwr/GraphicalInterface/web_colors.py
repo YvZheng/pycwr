@@ -1,13 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Web viewer color palette definitions based on the provided XML scheme."""
+"""Shared radar scales and optional contrast presets for the viewer."""
 
 from dataclasses import dataclass
 
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, ListedColormap, PowerNorm
+from matplotlib.colors import LinearSegmentedColormap, ListedColormap
 
-from ..configure.default_config import HYDROMETEOR_CLASS_COLORS, HYDROMETEOR_CLASS_SHORT_LABELS_ZH
-from ..draw._plot_core import ColorbarOptions, PlotStyle, default_colorbar_label, resolve_field_style
+from ..configure._color_tables import NAME_MAP
+from ..configure.default_config import (
+    HYDROMETEOR_CLASS_COLORS as HYDROMETEOR_CLASS_COLORS,
+    HYDROMETEOR_CLASS_SHORT_LABELS_ZH as HYDROMETEOR_CLASS_SHORT_LABELS_ZH,
+)
+from ..draw.colors import _GatePowerNorm, get_color_scale
+from ..draw._plot_core import (ColorbarOptions, PlotStyle, custom_gate_colors, default_colorbar_label,
+                               resolve_field_style)
 
 
 SPECIAL_COLORS = {
@@ -22,7 +28,7 @@ SPECIAL_COLORS = {
     "Wind": "#ffffff",
     "WindUT": "#0000ff",
     "RF": "#7c007c",
-    "ND": "#7c007c",
+    "ND": "#ffffff",
 }
 
 
@@ -48,43 +54,22 @@ class FieldPalette:
         return LinearSegmentedColormap.from_list("pycwr_web_linear_%s" % field_name, list(self.colors))
 
 
+def _field_palette(field_name):
+    scale = get_color_scale(field_name)
+    labels = scale.ticklabels if len(scale.levels) == len(scale.ticklabels) else tuple(
+        f"{v:g}" for v in scale.levels
+    )
+    return FieldPalette(scale.levels, labels, scale.colors)
+
+
+# Preserve the viewer's continuous/custom API. The standard discrete path
+# below uses the same gate classifications and exact boundaries as Python.
 PALETTES = {
-    "dBZ": FieldPalette(
-        levels=(-5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65),
-        labels=("-5", "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65"),
-        colors=(
-            "#00aca4", "#c0c0fe", "#7a72ee", "#1e26d0", "#a6fca8",
-            "#00ea00", "#10921a", "#fcf464", "#c8c802", "#8c8c00",
-            "#feacac", "#fe6454", "#ee0230", "#d48efe", "#aa24fa",
-        ),
-    ),
-    "dBT": FieldPalette(
-        levels=(-5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65),
-        labels=("-5", "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65"),
-        colors=(
-            "#00aca4", "#c0c0fe", "#7a72ee", "#1e26d0", "#a6fca8",
-            "#00ea00", "#10921a", "#fcf464", "#c8c802", "#8c8c00",
-            "#feacac", "#fe6454", "#ee0230", "#d48efe", "#aa24fa",
-        ),
-    ),
-    "V": FieldPalette(
-        levels=(-30, -27, -20, -15, -10, -5, -1, 0, 1, 5, 10, 15, 20, 27),
-        labels=("-30", "-27", "-20", "-15", "-10", "-5", "-1", "0", "1", "5", "10", "15", "20", "27"),
-        colors=(
-            "#7ee0fe", "#00e0fe", "#00b0b0", "#00fe00", "#00c400", "#008000",
-            "#fefefe", "#fcfcfc", "#fe0000", "#fe5858", "#feb0b0", "#fe7c00",
-            "#fed200", "#fefe00",
-        ),
-    ),
-    "W": FieldPalette(
-        levels=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
-        labels=("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"),
-        colors=(
-            "#e0e0e0", "#7ce0e0", "#00e0e0", "#00b0b0", "#00fefe", "#00c400",
-            "#008000", "#fefe00", "#fed200", "#fe7c00", "#feb0b0", "#af5858",
-            "#fe0000", "#e60000",
-        ),
-    ),
+    key: _field_palette(key)
+    for key in ("dBZ", "dBT", "V", "W", "RR", "ZDR", "LDR", "CC", "PhiDP", "KDP", "HCL",
+                "Zc", "Vc", "Wc", "KDPc", "ZDRc", "ET", "VIL", "CR", "CS", "VWP")
+}
+PALETTES.update({
     "SNRH": FieldPalette(
         levels=(-5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65),
         labels=("-5", "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65"),
@@ -112,70 +97,14 @@ PALETTES = {
             "#ff7200", "#ff1f00", "#c10000", "#d400aa",
         ),
     ),
-    "RR": FieldPalette(
-        levels=(0.05, 0.1, 0.2, 0.5, 0.8, 1, 2, 5, 8, 10, 20, 50, 80, 100, 200, 500),
-        labels=("0.05", "0.1", "0.2", "0.5", "0.8", "1", "2", "5", "8", "10", "20", "50", "80", "100", "200", "500"),
-        colors=(
-            "#003cff", "#00efef", "#00babf", "#00837d", "#008938", "#00b729",
-            "#00da0d", "#00ff00", "#ffff3b", "#fff000", "#ffc600", "#ffa500",
-            "#ff7200", "#ff1f00", "#c10000", "#d400aa",
-        ),
-    ),
-    "ZDR": FieldPalette(
-        levels=(-4, -3, -2, -1, 0, 0.2, 0.5, 0.8, 1, 1.5, 2, 2.5, 3, 3.5, 4, 5),
-        labels=("-4", "-3", "-2", "-1", "0", "0.2", "0.5", "0.8", "1", "1.5", "2", "2.5", "3", "3.5", "4", "5"),
-        colors=(
-            "#464646", "#6e6e6e", "#969696", "#c8c8c8", "#dcf0dc", "#00c027",
-            "#00e80a", "#24ff24", "#ffff1e", "#ffe600", "#ffbc00", "#ff9800",
-            "#ff5e00", "#f20f00", "#bb003a", "#ff00ff",
-        ),
-    ),
-    "LDR": FieldPalette(
-        levels=(-30, -28, -26, -24, -22, -20, -18, -16, -14, -12, -10, -8, -6, -4, -2, 0),
-        labels=("-30", "-28", "-26", "-24", "-22", "-20", "-18", "-16", "-14", "-12", "-10", "-8", "-6", "-4", "-2", "0"),
-        colors=(
-            "#003cff", "#00efef", "#00babf", "#00837d", "#008938", "#00b729",
-            "#00da0d", "#00ff00", "#ffff3b", "#fff000", "#ffc600", "#ffa500",
-            "#ff7200", "#ff1f00", "#c10000", "#d400aa",
-        ),
-    ),
-    "CC": FieldPalette(
-        levels=(0, 0.1, 0.3, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 1.01),
-        labels=("0", "0.1", "0.3", "0.5", "0.6", "0.7", "0.8", "0.85", "0.9", "0.92", "0.94", "0.95", "0.96", "0.97", "0.98", "0.99", "1.01"),
-        colors=(
-            "#003cff", "#00efef", "#00babf", "#00837d", "#008938", "#00b729",
-            "#00da0d", "#00ff00", "#ffff3b", "#fff000", "#ffc600", "#ffa500",
-            "#ff7200", "#ff1f00", "#c10000", "#d400aa", "#7c007c",
-        ),
-    ),
-    "PhiDP": FieldPalette(
-        levels=(0, 24, 48, 72, 96, 120, 144, 168, 192, 216, 240, 264, 288, 312, 336, 360),
-        labels=("0", "24", "48", "72", "96", "120", "144", "168", "192", "216", "240", "264", "288", "312", "336", "360"),
-        colors=(
-            "#003cff", "#00efef", "#00babf", "#00837d", "#008938", "#00b729",
-            "#00da0d", "#00ff00", "#ffff3b", "#fff000", "#ffc600", "#ffa500",
-            "#ff7200", "#ff1f00", "#c10000", "#d400aa",
-        ),
-    ),
-    "KDP": FieldPalette(
-        levels=(-0.8, -0.4, -0.2, -0.1, 0.1, 0.15, 0.22, 0.33, 0.5, 0.75, 1.1, 1.7, 2.4, 3.1, 7, 20),
-        labels=("-0.8", "-0.4", "-0.2", "-0.1", "0.1", "0.15", "0.22", "0.33", "0.5", "0.75", "1.1", "1.7", "2.4", "3.1", "7", "20"),
-        colors=(
-            "#00ffff", "#00efef", "#00a8ac", "#b4b4b4", "#b4b4b4", "#00c027",
-            "#00e80a", "#24ff24", "#ffff1e", "#ffe600", "#ffbc00", "#ff9800",
-            "#ff5e00", "#f20f00", "#bb003a", "#ff00ff",
-        ),
-    ),
-    "HCL": FieldPalette(
-        levels=tuple(range(1, len(HYDROMETEOR_CLASS_SHORT_LABELS_ZH) + 1)),
-        labels=HYDROMETEOR_CLASS_SHORT_LABELS_ZH,
-        colors=HYDROMETEOR_CLASS_COLORS,
-    ),
-}
+})
 
 
 def get_palette(field_name):
-    return PALETTES.get(field_name)
+    palette = PALETTES.get(field_name)
+    if palette is None and str(field_name).casefold() in NAME_MAP:
+        return _field_palette(field_name)
+    return palette
 
 
 def _finite_values(field_data):
@@ -229,75 +158,51 @@ def build_web_style(
     clabel=None,
     colorbar_visible=True,
     colorbar_orientation="vertical",
+    range_mode=None,
+    source_gates=False,
+    **color_options,
 ):
     palette = get_palette(field_key)
     preset = (preset or "standard").strip().lower()
     if preset not in ("standard", "fine_detail", "weak_echo"):
         preset = "standard"
-    if preset != "standard":
-        value_range = _preset_range(field_key, field_data, palette, preset)
-        gamma = 0.82 if preset == "fine_detail" else 0.72
-        colorbar = ColorbarOptions(
-            visible=colorbar_visible,
-            orientation=colorbar_orientation,
-            label=clabel or default_colorbar_label(field_key),
-            ticks=list(palette.levels) if palette is not None else None,
-            ticklabels=list(palette.labels) if palette is not None else None,
-        )
-        if palette is not None:
-            return PlotStyle(
-                cmap=palette.continuous_cmap(field_key),
-                value_range=value_range,
-                norm=PowerNorm(gamma=gamma, vmin=value_range[0], vmax=value_range[1], clip=True),
-                continuous=True,
-                colorbar=colorbar,
+    if str(field_key).casefold() in NAME_MAP:
+        # Percentile stretching can move the zero of a velocity palette
+        # or even colour negative velocities as outbound.
+        if ((preset == "standard" and not continuous)
+                or NAME_MAP[field_key.casefold()] in ("hcl", "velocity")):
+            return resolve_field_style(
+                radar, sweep, field_key, field_data, colorbar_visible=colorbar_visible,
+                colorbar_orientation=colorbar_orientation, colorbar_label=clabel,
+                source_gates=source_gates, range_mode=range_mode, **color_options,
             )
-        fallback = resolve_field_style(
-            radar,
-            sweep,
-            field_key,
-            field_data,
-            value_range=value_range,
-            continuous=True,
-            colorbar_visible=colorbar_visible,
-            colorbar_orientation=colorbar_orientation,
-            colorbar_label=clabel,
-        )
-        fallback.norm = PowerNorm(gamma=gamma, vmin=value_range[0], vmax=value_range[1], clip=True)
-        return fallback
+        if NAME_MAP[field_key.casefold()] == "reflectivity" and (
+                preset == "weak_echo" or color_options.get("reflectivity_mode") == "clear_air"):
+            palette = _field_palette("clear_air")
     if palette is None:
-        return resolve_field_style(
-            radar,
-            sweep,
-            field_key,
-            field_data,
-            continuous=continuous,
-            colorbar_visible=colorbar_visible,
-            colorbar_orientation=colorbar_orientation,
-            colorbar_label=clabel,
+        limits = _preset_range(field_key, field_data, None, preset) if preset != "standard" else None
+        style = resolve_field_style(
+            radar, sweep, field_key, field_data, value_range=limits,
+            continuous=continuous or preset != "standard", colorbar_visible=colorbar_visible,
+            colorbar_orientation=colorbar_orientation, colorbar_label=clabel,
+            source_gates=source_gates, range_mode=range_mode, **color_options,
         )
-    if continuous:
-        return PlotStyle(
-            cmap=palette.continuous_cmap(field_key),
-            value_range=(float(palette.levels[0]), float(palette.levels[-1])),
-            continuous=True,
+    else:
+        limits = _preset_range(field_key, field_data, palette, preset) if preset != "standard" else (
+            float(palette.levels[0]), float(palette.levels[-1]))
+        continuous = continuous or preset != "standard"
+        style = PlotStyle(
+            cmap=palette.continuous_cmap(field_key) if continuous else palette.discrete_cmap(field_key),
+            value_range=limits, continuous=continuous,
+            levels=None if continuous else palette.boundaries(),
             colorbar=ColorbarOptions(
-                visible=colorbar_visible,
-                orientation=colorbar_orientation,
+                visible=colorbar_visible, orientation=colorbar_orientation,
                 label=clabel or default_colorbar_label(field_key),
-                ticks=list(palette.levels),
-                ticklabels=list(palette.labels),
+                ticks=list(palette.levels), ticklabels=list(palette.labels),
             ),
         )
-    return PlotStyle(
-        cmap=palette.discrete_cmap(field_key),
-        levels=palette.boundaries(),
-        continuous=False,
-        colorbar=ColorbarOptions(
-            visible=colorbar_visible,
-            orientation=colorbar_orientation,
-            label=clabel or default_colorbar_label(field_key),
-            ticks=list(palette.levels),
-            ticklabels=list(palette.labels),
-        ),
-    )
+        custom_gate_colors(style, radar, sweep, field_key, field_data, range_mode, source_gates, color_options)
+    if preset != "standard":
+        gamma = 0.82 if preset == "fine_detail" else 0.72
+        style.norm = _GatePowerNorm(gamma, *limits, clip=True)
+    return style

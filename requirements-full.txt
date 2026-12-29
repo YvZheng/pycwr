@@ -1,6 +1,7 @@
 -r requirements-core.txt
+netCDF4
 matplotlib
 cartopy
 Flask>=3.0
-arm_pyart>=2.1,<3; python_version >= "3.10"
+arm_pyart>=2.1; python_version >= "3.10"
 xradar>=0.7; python_version >= "3.10"

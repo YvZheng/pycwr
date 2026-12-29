@@ -8,9 +8,13 @@ dist/
 .coverage
 .coverage.*
 htmlcov/
+/test/artifacts/
 
 pycwr/core/RadarGridC*.so
 pycwr/core/RadarGridC.c
+pycwr/io/_codes.c
+pycwr/io/_codes*.so
+pycwr/io/_codes*.pyd
 
 AGENTS.md
 *-handoff.md
@@ -22,7 +26,6 @@ docs/*.docx
 docs/write_nexrad_level2_msg1.py
 docs/write_nexrad_level2_msg31.py
 docs/WriteWSR98D.py
-docs/draw_quickstart.md
 docs/web_viewer_quickstart.md
 
 scripts/bench_geometry.py

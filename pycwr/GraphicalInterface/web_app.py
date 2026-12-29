@@ -6,24 +6,20 @@ from __future__ import annotations
 import io
 import json
 import os
-import re
 import secrets
 import threading
 import webbrowser
 from collections import OrderedDict
 from pathlib import Path
 
-import matplotlib
 import numpy as np
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
 from flask import Flask, jsonify, render_template, request, send_file
+from matplotlib.figure import Figure
 
 from ..configure.default_config import HYDROMETEOR_CLASS_NAMES_ZH
 from ..configure.location_config import last_open_dir
 from ..draw._plot_core import (
+    _reflectivity_mode,
     CartesianReferenceOptions,
     MapOptions,
     ccrs,
@@ -35,7 +31,7 @@ from ..draw._plot_core import (
 )
 from ..interp import parse_radar_time_from_filename
 from ..io import read_auto
-from ..io.util import radar_format
+from ..io.util import _require_site_coordinates, _station_code, radar_format
 from .web_colors import SPECIAL_COLORS, build_web_style
 
 
@@ -44,7 +40,6 @@ BLOCKED_ARCHIVE_PATTERNS = (".tar.gz", ".tgz", ".zip", ".whl")
 PREFERRED_FIELDS = ("dBZ", "V", "W", "ZDR", "KDP", "CC", "SNRH", "SNRV", "SQI", "RR", "LDR", "PhiDP")
 IGNORED_DIRECTORIES = {"__pycache__", ".git", ".hg", ".svn", "dist", "build", ".venv", "venv", "node_modules"}
 IGNORED_SUFFIXES = {".py", ".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".log", ".html", ".css", ".js"}
-_STATION_CODE_RE = re.compile(r"(Z[A-Z]?\d{3,4})", re.IGNORECASE)
 
 
 class RadarFileCache(object):
@@ -239,10 +234,7 @@ def _flatten_file_nodes(node, files=None):
 
 
 def _extract_station_code(path):
-    match = _STATION_CODE_RE.search(Path(path).name)
-    if match is None:
-        return "UNKNOWN"
-    return match.group(1).upper()
+    return _station_code(path) or "UNKNOWN"
 
 
 def _safe_parse_scan_time(path):
@@ -435,6 +427,25 @@ def _parse_preset(default="standard"):
     return value
 
 
+def _parse_color_options():
+    options = {}
+    for key in ("missing_color", "under_color"):
+        color = request.args.get(key, "white").strip().lower()
+        if color not in ("transparent", "white", "black"):
+            raise ValueError(f"Invalid {key}. Use transparent, white or black.")
+        options[key] = color
+    folded = request.args.get("folded_color", "purple").strip().lower()
+    if folded not in ("purple", "transparent"):
+        raise ValueError("Invalid folded_color. Use purple or transparent.")
+    options["folded_color"] = SPECIAL_COLORS["RF"] if folded == "purple" else "transparent"
+    mode = request.args.get("reflectivity_mode", "auto").strip().lower()
+    if mode not in ("auto", "precipitation", "clear_air"):
+        raise ValueError("Invalid reflectivity_mode. Use auto, precipitation or clear_air.")
+    if mode != "auto":
+        options["reflectivity_mode"] = mode
+    return options
+
+
 def _clip_field_range(field, max_range_km):
     if max_range_km is None or "range" not in field.coords:
         return field
@@ -470,10 +481,10 @@ def _map_tick_step(max_range_km):
     return 1.0
 
 
-def _theme_axes(fig, ax, artist):
-    background = SPECIAL_COLORS["Background1"]
-    axis_color = SPECIAL_COLORS["Axis"]
-    text_color = SPECIAL_COLORS["Text1"]
+def _theme_axes(fig, ax, artist, dark=False, transparent=False):
+    background = SPECIAL_COLORS["Background1"] if dark else ("none" if transparent else "white")
+    axis_color = SPECIAL_COLORS["Axis"] if dark else "#526578"
+    text_color = SPECIAL_COLORS["Text1"] if dark else "#1b3247"
     fig.patch.set_facecolor(background)
     ax.set_facecolor(background)
     ax.tick_params(colors=axis_color)
@@ -492,9 +503,30 @@ def _theme_axes(fig, ax, artist):
             spine.set_edgecolor(axis_color)
 
 
+def _send_png(fig, cartesian_ax=None):
+    """Send the image and the exact Cartesian viewport used for section picking."""
+    bounds = {}
+    if cartesian_ax is not None:
+        def remember_bounds(event):
+            # Tight cropping changes the transform. Only the final draw has
+            # the pixel coordinates of the PNG, measured from its top left.
+            box = cartesian_ax.bbox
+            bounds.update(left=box.x0, top=int(event.renderer.height) - box.y1,
+                          width=box.width, height=box.height, rangeKm=cartesian_ax.get_xlim()[1])
+
+        fig.canvas.mpl_connect("draw_event", remember_bounds)
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=fig.dpi, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    buffer.seek(0)
+    response = send_file(buffer, mimetype="image/png")
+    if bounds:
+        response.headers["X-Pycwr-Plot-Bounds"] = json.dumps(bounds, allow_nan=False)
+    return response
+
+
 def _error_png(message, width=900, height=800, status=400):
     dpi = 100
-    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi)
+    fig = Figure(figsize=(width / dpi, height / dpi), dpi=dpi)
     ax = fig.add_subplot(111)
     fig.patch.set_facecolor(SPECIAL_COLORS["Background1"])
     ax.set_facecolor(SPECIAL_COLORS["Background1"])
@@ -509,11 +541,7 @@ def _error_png(message, width=900, height=800, status=400):
         fontsize=12,
         wrap=True,
     )
-    buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches="tight")
-    plt.close(fig)
-    buffer.seek(0)
-    return send_file(buffer, mimetype="image/png"), status
+    return _send_png(fig), status
 
 
 def _log_and_mask_error(app, exc, message, status):
@@ -521,9 +549,14 @@ def _log_and_mask_error(app, exc, message, status):
     return jsonify({"ok": False, "error": message}), status
 
 
-def _render_png(radar, field_name, sweep, mapped, continuous, width, height, range_mode, max_range_km, preset):
+def _render_png(radar, field_name, sweep, mapped, continuous, width, height, range_mode, max_range_km, preset, **color_options):
+    if mapped:
+        _require_site_coordinates(radar)
+    else:
+        radar._require_altitude()
     field, field_key = resolve_field_data(radar, sweep, field_name, range_mode=range_mode)
     field = _clip_field_range(field, max_range_km)
+    dark = color_options.get("missing_color") == color_options.get("under_color") == "black"
     style = build_web_style(
         radar,
         sweep,
@@ -534,9 +567,10 @@ def _render_png(radar, field_name, sweep, mapped, continuous, width, height, ran
         clabel=None,
         colorbar_visible=True,
         colorbar_orientation="vertical",
+        source_gates=True, range_mode=range_mode, **color_options,
     )
     dpi = 100
-    fig = plt.figure(figsize=(max(width, 320) / dpi, max(height, 320) / dpi), dpi=dpi)
+    fig = Figure(figsize=(max(width, 320) / dpi, max(height, 320) / dpi), dpi=dpi)
     if mapped:
         if ccrs is None:
             raise RuntimeError("Map plotting requires cartopy.")
@@ -551,10 +585,13 @@ def _render_png(radar, field_name, sweep, mapped, continuous, width, height, ran
             map_options=MapOptions(
                 data_crs=ccrs.PlateCarree(),
                 tick_step_degrees=_map_tick_step(max_range_km),
+                # Use the packaged province outlines without network access.
+                add_ocean=False, add_land=False, add_lakes=False, add_rivers=False,
                 province_linewidth=0.8,
                 province_alpha=1.0,
             ),
         )
+        ax.set_title(default_sweep_title(radar, sweep))
     else:
         ax = fig.add_subplot(111)
         artist = plot_cartesian(
@@ -571,15 +608,9 @@ def _render_png(radar, field_name, sweep, mapped, continuous, width, height, ran
                 ring_spacing_km=_ring_spacing_km(max_range_km),
             ),
         )
-    if not mapped:
-        ax.set_title(default_sweep_title(radar, sweep))
-    _theme_axes(fig, ax, artist)
+    _theme_axes(fig, ax, artist, dark=dark, transparent="transparent" in color_options.values())
     fig.tight_layout()
-    buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches="tight")
-    plt.close(fig)
-    buffer.seek(0)
-    return send_file(buffer, mimetype="image/png")
+    return _send_png(fig, None if mapped else ax)
 
 
 def _resolve_style_reference(radar, field_name, range_mode):
@@ -609,7 +640,7 @@ def _section_height_limit(section, field_name):
     return (0.0, upper_km)
 
 
-def _render_section_png(radar, field_name, start_xy_km, end_xy_km, width, height, range_mode, preset):
+def _render_section_png(radar, field_name, start_xy_km, end_xy_km, width, height, range_mode, preset, **color_options):
     start_xy_km = np.asarray(start_xy_km, dtype=np.float64)
     end_xy_km = np.asarray(end_xy_km, dtype=np.float64)
     if start_xy_km.shape != (2,) or end_xy_km.shape != (2,):
@@ -625,6 +656,7 @@ def _render_section_png(radar, field_name, start_xy_km, end_xy_km, width, height
         range_mode=range_mode,
     )
     sweep_index, field_key, field_data = _resolve_style_reference(radar, field_name, range_mode=range_mode)
+    dark = color_options.get("missing_color") == color_options.get("under_color") == "black"
     style = build_web_style(
         radar,
         sweep_index,
@@ -635,10 +667,11 @@ def _render_section_png(radar, field_name, start_xy_km, end_xy_km, width, height
         clabel=None,
         colorbar_visible=True,
         colorbar_orientation="vertical",
+        **color_options,
     )
 
     dpi = 100
-    fig = plt.figure(figsize=(max(width, 420) / dpi, max(height, 240) / dpi), dpi=dpi)
+    fig = Figure(figsize=(max(width, 420) / dpi, max(height, 240) / dpi), dpi=dpi)
     ax = fig.add_subplot(111)
     height_limit = _section_height_limit(section, field_name)
     artist = plot_vertical_section(
@@ -661,16 +694,12 @@ def _render_section_png(radar, field_name, start_xy_km, end_xy_km, width, height
         transform=ax.transAxes,
         ha="left",
         va="bottom",
-        color=SPECIAL_COLORS["Text1"],
+        color=SPECIAL_COLORS["Text1"] if dark else "#1b3247",
         fontsize=8.5,
     )
-    _theme_axes(fig, ax, artist)
+    _theme_axes(fig, ax, artist, dark=dark, transparent="transparent" in color_options.values())
     fig.tight_layout()
-    buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", dpi=dpi, facecolor=fig.get_facecolor(), bbox_inches="tight")
-    plt.close(fig)
-    buffer.seek(0)
-    return send_file(buffer, mimetype="image/png")
+    return _send_png(fig)
 
 
 def create_app(allowed_roots=None, auth_token=None):
@@ -756,6 +785,10 @@ def create_app(allowed_roots=None, auth_token=None):
             return _log_and_mask_error(app, exc, "Unable to read radar metadata.", 500)
         fields = _available_fields(radar)
         sweeps = list(range(int(radar.nsweeps)))
+        site = {}
+        for key in ("longitude", "latitude", "altitude"):
+            value = float(radar.scan_info[key].values)
+            site[key] = value if np.isfinite(value) else None
         return jsonify(
             {
                 "ok": True,
@@ -764,17 +797,16 @@ def create_app(allowed_roots=None, auth_token=None):
                 "fields": fields,
                 "field_legends": _field_legends(fields),
                 "field_sweeps": _field_sweeps(radar, fields),
+                "folded_sweeps": {name: sorted(map(int, masks))
+                                  for name, masks in getattr(radar, "range_folded", {}).items() if masks},
+                "reflectivity_mode": _reflectivity_mode(radar, 0),
                 "sweeps": sweeps,
                 "native_support": _native_field_support(radar, fields),
                 "sweep_profiles": _sweep_profiles(radar),
                 "fixed_angles": [float(value) for value in radar.scan_info.fixed_angle.values],
                 "scan_type": str(radar.scan_info.scan_type.values),
                 "start_time": str(radar.scan_info.start_time.values),
-                "site": {
-                    "longitude": float(radar.scan_info.longitude.values),
-                    "latitude": float(radar.scan_info.latitude.values),
-                    "altitude": float(radar.scan_info.altitude.values),
-                },
+                "site": site,
             }
         )
 
@@ -794,7 +826,10 @@ def create_app(allowed_roots=None, auth_token=None):
             preset = _parse_preset(default="standard")
             width = _parse_int("width", 960, minimum=320, maximum=2200)
             height = _parse_int("height", 960 if not mapped else 820, minimum=320, maximum=2200)
-            return _render_png(radar, field_name, sweep, mapped, continuous, width, height, range_mode, max_range_km, preset)
+            return _render_png(
+                radar, field_name, sweep, mapped, continuous, width, height, range_mode,
+                max_range_km, preset, **_parse_color_options(),
+            )
         except PermissionError:
             return _error_png("Requested file is outside the allowed roots.", status=403)
         except FileNotFoundError:
@@ -840,6 +875,7 @@ def create_app(allowed_roots=None, auth_token=None):
                 height=height,
                 range_mode=range_mode,
                 preset=preset,
+                **_parse_color_options(),
             )
         except PermissionError:
             return _error_png("Requested file is outside the allowed roots.", status=403)

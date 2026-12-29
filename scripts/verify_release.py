@@ -7,6 +7,7 @@ import sys
 import zipfile
 
 from packaging.utils import parse_sdist_filename, parse_wheel_filename
+from packaging.version import Version
 
 
 def expected_targets():
@@ -34,6 +35,9 @@ def verify(directory, release_version):
     expected = expected_targets()
     seen = set()
     sources = []
+    extensions = ["pycwr/core/RadarGridC"]
+    if Version(release_version).release[:2] >= (1, 1):
+        extensions.append("pycwr/io/_codes")
     for path in paths:
         if path.name.endswith(".tar.gz"):
             sources.append(parse_sdist_filename(path.name))
@@ -50,9 +54,10 @@ def verify(directory, release_version):
         seen.add(target)
         suffix = ".pyd" if target[1].startswith("win_") else ".so"
         with zipfile.ZipFile(path) as archive:
-            if not any(entry.startswith("pycwr/core/RadarGridC.") and entry.endswith(suffix)
-                       for entry in archive.namelist()):
-                raise ValueError(f"Missing compiled RadarGridC extension in {path.name}")
+            for module in extensions:
+                if not any(entry.startswith(module + ".") and entry.endswith(suffix)
+                           for entry in archive.namelist()):
+                    raise ValueError(f"Missing compiled {module} extension in {path.name}")
     if len(sources) != 1 or sources[0][0] != "pycwr" or str(sources[0][1]) != release_version:
         raise ValueError(f"Expected exactly one source distribution for {release_version}")
     if seen != expected:

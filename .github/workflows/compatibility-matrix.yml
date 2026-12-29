@@ -19,7 +19,7 @@ jobs:
       MPLBACKEND: Agg
       PYCWR_RUN_SLOW_SAMPLE_TESTS: "0"
       PYART_QUIET: "1"
-      CORE_ONLY: ${{ matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' }}
+      CORE_ONLY: ${{ matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.python-version == '3.15' }}
     defaults:
       run:
         shell: bash
@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26, windows-2025, windows-11-arm]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         exclude:
           - {os: windows-11-arm, python-version: "3.9"}
           - {os: windows-11-arm, python-version: "3.10"}
@@ -51,7 +51,7 @@ jobs:
             setup.py
 
       - name: Upgrade packaging tools
-        run: python -m pip install --upgrade pip setuptools wheel build
+        run: python -m pip install --upgrade pip build
 
       - name: Check interpreter architecture
         env:
@@ -66,19 +66,17 @@ jobs:
               raise SystemExit("Unexpected interpreter architecture")
           PY
 
-      - name: Install test dependencies
-        run: |
-          if [[ "$CORE_ONLY" == true ]]; then
-            python -m pip install -r requirements-core.txt
-          else
-            python -m pip install -r requirements-full.txt PyYAML
-          fi
-
       - name: Build source and wheel distributions
         run: python -m build
 
-      - name: Install wheel artifact
-        run: python -m pip install --force-reinstall --no-deps dist/*.whl
+      - name: Install wheel with its declared dependencies
+        run: |
+          wheel=(dist/*.whl)
+          if [[ "$CORE_ONLY" == true ]]; then
+            python -m pip install "${wheel[0]}"
+          else
+            python -m pip install "${wheel[0]}[full]" PyYAML
+          fi
 
       - name: Smoke-test installed wheel
         run: |
@@ -87,7 +85,7 @@ jobs:
         working-directory: ${{ runner.temp }}
 
       - name: Fetch verified CINRAD samples
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' || matrix.python-version == '3.15'
         run: |
           python scripts/ci_fetch_samples.py "${{ runner.temp }}/radar"
           echo "PYCWR_SAMPLE_DIR=${{ runner.temp }}/radar" >> "$GITHUB_ENV"

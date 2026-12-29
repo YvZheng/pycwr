@@ -61,6 +61,36 @@ class VolumeRegressionTests(unittest.TestCase):
         radar.add_product_CR_xy(axis, axis, range_mode="aligned")
         self.assertIn("CR", radar.product)
 
+    def test_redrawing_product_can_resize_only_its_own_axes(self):
+        wide = np.linspace(-0.05, 0.05, 9)
+        tight = np.linspace(-0.02, 0.02, 5)
+        for method, args in (("add_product_CR_lonlat", ()), ("add_product_CAPPI_lonlat", (500.,))):
+            with self.subTest(method=method):
+                radar, fresh = make_radar(), make_radar()
+                for obj in (radar, fresh):
+                    obj.add_product_CR_xy(wide * 1e5, wide * 1e5)
+                render = getattr(radar, method)
+                render(120 + wide, 30 + wide, *args)
+                render(120 + tight, 30 + tight, *args)
+                getattr(fresh, method)(120 + tight, 30 + tight, *args)
+                self.assertTrue(radar.product.identical(fresh.product))
+                render(120 + tight, 30 + tight, *args, range_mode="aligned")
+                before = radar.product.copy(deep=True)
+                with self.assertRaisesRegex(ValueError, "shared with"):
+                    render(120 + wide, 30 + wide, *args)
+                self.assertTrue(radar.product.identical(before))
+
+    def test_auxiliary_coordinates_prevent_resize_and_relabelling(self):
+        radar = make_radar()
+        axis = np.array([2000., 3000.])
+        radar.add_product_CR_xy(axis, axis)
+        radar.product.coords["aux"] = ("y_cr", [1, 2])
+        before = radar.product.copy(deep=True)
+        for x in (axis, np.append(axis, 4000.)):
+            with self.subTest(x=x), self.assertRaisesRegex(ValueError, "shared with aux"):
+                radar.add_product_CR_xy(x, axis + 500.)
+            self.assertTrue(radar.product.identical(before))
+
     def test_grid_shapes_are_checked_before_interpolation(self):
         axis = np.array([0.0, 180.0])
         grid = np.zeros((1, 2))

@@ -1656,14 +1656,19 @@ class PRD(object):
 
     def _set_product_axes(self, coordinates, *replaced):
         """Check every shared axis before changing any product coordinates."""
+        resized = []
         for axis, values in coordinates.items():
             if axis not in self.product.coords or np.array_equal(self.product.coords[axis].values, values):
                 continue
-            for name, field in self.product.data_vars.items():
-                if name not in replaced and axis in field.dims:
+            for name, field in self.product.variables.items():
+                if name != axis and name not in replaced and axis in field.dims:
                     raise ValueError(f"Cannot change {axis} shared with {name}. Use the same grid.")
             if len(values) != self.product.sizes[axis]:
-                raise ValueError(f"Cannot resize existing product dimension {axis}.")
+                resized.append(axis)
+        if resized:
+            # Only the products being recomputed depend on these dimensions.
+            self.product = self.product.drop_dims(resized).assign_coords(coordinates)
+            return
         for axis, values in coordinates.items():
             self.product.coords[axis] = values
 

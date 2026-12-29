@@ -466,15 +466,16 @@ def radar_format(filename):
             fh.seek(28, 0)
 
         fh.seek(100, 0)
-        sc_flag = fh.read(9)
-        fh.seek(116, 0)
-        cc_flag = fh.read(9)
-
-        if cc_flag == b"CINRAD/CC" or sc_flag in (b"CINRAD/SC", b"CINRAD/CD"):
+        header = fh.read(36)
+        is_sc = header[:9] in (b"CINRAD/SC", b"CINRAD/CD")
+        # The 20-byte model field at offset 116 also occurs as CINRAD-CC-D.
+        model = header[16:].partition(b"\0")[0].rstrip()
+        is_cc = model.startswith(b"CINRAD/CC") or model == b"CINRAD-CC-D"
+        if is_cc or is_sc:
             size = _radar_size(fh)
-            if (size - 1024) % 3000 == 0 and cc_flag == b"CINRAD/CC":
+            if is_cc and (size - 1024) % 3000 == 0:
                 return "CC"
-            if (size - 1024) % 4000 == 0 and sc_flag in (b"CINRAD/SC", b"CINRAD/CD"):
+            if is_sc and (size - 1024) % 4000 == 0:
                 return "SC"
         source_name = getattr(filename, 'name', '') if borrowed else filename
         return _get_radar_type(source_name) if isinstance(source_name, (str, bytes, os.PathLike)) else None

@@ -22,11 +22,11 @@ def _place(buffer, offset, payload):
     buffer[offset:offset + len(payload)] = payload
 
 
-def cc_fixture(gate_counts=(4,), ray_counts=None):
+def cc_fixture(gate_counts=(4,), ray_counts=None, radar_type=b'CINRAD/CC'):
     from pycwr.io.BaseDataProtocol.CCProtocol import dtype_cc as p
     ray_counts = ray_counts or (2,) * len(gate_counts)
     header = bytearray(1024)
-    _place(header, 0, _packed(p.BaseDataHeader['RadarHeader1'], cRadarType=b'CINRAD/CC',
+    _place(header, 0, _packed(p.BaseDataHeader['RadarHeader1'], cRadarType=radar_type,
         lLongitudeValue=120 * 3600000, lLatitudeValue=30 * 3600000, lHeight=100000,
         ucSYear1=20, ucSYear2=26, ucSMonth=1, ucSDay=1, ucEYear1=20, ucEYear2=26,
         ucEMonth=1, ucEDay=1, ucESecond=10, ucScanMode=100 + len(gate_counts)))
@@ -165,6 +165,15 @@ class SyntheticReaderContracts(unittest.TestCase):
         radar = self._check_read('CC', cc_fixture())
         np.testing.assert_allclose(radar.fields[0].dBZ[0], [0, np.nan, 2, 3], equal_nan=True)
         np.testing.assert_allclose(radar.fields[0].azimuth, [0, 180])
+
+    def test_cc_d_header_detection(self):
+        from pycwr.io import radar_format
+
+        payload = cc_fixture(radar_type=b'CINRAD-CC-D')
+        self._check_read('CC', payload)
+        self.assertIsNone(radar_format(io.BytesIO(payload[:-1])))
+        for other in (b'CINRAD-CC-DX', b'YLD3-D'):
+            self.assertIsNone(radar_format(io.BytesIO(cc_fixture(radar_type=other))))
 
     def test_sc_minimal_public_reader(self):
         radar = self._check_read('SC', sc_fixture())

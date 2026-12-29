@@ -337,7 +337,8 @@ def _resolve_velocity_field_name(prd, sweep, field_name=None):
         # of m/s, so a unit check alone cannot identify a velocity field.
         moment = CINRAD_field_mapping.get(field_name, field_name)
         if moment not in ("velocity", "corrected_velocity") and (
-            moment in CINRAD_field_mapping.values() or field_name in ("FLAG", "HCL_CONF", "RR")
+            moment in CINRAD_field_mapping.values()
+            or field_name in ("FLAG", "HCL_CONF", "RR", "POTS", "COP", "DR")
         ):
             raise ValueError("field %s is not radial velocity" % field_name)
         return str(field_name)

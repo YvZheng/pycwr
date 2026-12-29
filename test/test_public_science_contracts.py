@@ -388,8 +388,11 @@ class RemainingSciencePublicContracts(unittest.TestCase):
         from pycwr.retrieve import select_velocity_field
 
         radar = make_radar()
-        radar.fields[0]["W"] = radar.fields[0].V.copy()
-        for name in ("dBZ", "ZDR", "KDP", "CC", "W"):
+        for name in ("W", "POTS", "COP", "DR", "VELSZ"):
+            radar.fields[0][name] = radar.fields[0].V.copy()
+        self.assertEqual(select_velocity_field(radar, 0), "V")
+        self.assertEqual(select_velocity_field(radar, 0, "VELSZ"), "VELSZ")
+        for name in ("dBZ", "ZDR", "KDP", "CC", "W", "POTS", "COP", "DR"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "radial velocity"):
                 radar.retrieve_vvp(0, field_name=name)
         with self.assertRaises(KeyError):

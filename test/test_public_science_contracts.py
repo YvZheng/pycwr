@@ -384,6 +384,24 @@ class RemainingSciencePublicContracts(unittest.TestCase):
         with self.assertRaises(KeyError):
             select_velocity_field(radar, 0)
 
+    def test_wind_inputs_distinguish_velocity_from_other_radar_moments(self):
+        from pycwr.retrieve import select_velocity_field
+
+        radar = make_radar()
+        radar.fields[0]["W"] = radar.fields[0].V.copy()
+        for name in ("dBZ", "ZDR", "KDP", "CC", "W"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "radial velocity"):
+                radar.retrieve_vvp(0, field_name=name)
+        with self.assertRaises(KeyError):
+            select_velocity_field(radar, 0, "corrected_velocity")
+        for key in ("Vc", "custom_doppler"):
+            radar.fields[0][key] = radar.fields[0].V.copy()
+        self.assertEqual(select_velocity_field(radar, 0, "velocity"), "V")
+        self.assertEqual(select_velocity_field(radar, 0, "corrected_velocity"), "Vc")
+        self.assertEqual(select_velocity_field(radar, 0, "custom_doppler"), "custom_doppler")
+        radar.fields[0]["velocity"] = radar.fields[0].V.copy()
+        self.assertEqual(select_velocity_field(radar, 0, "velocity"), "velocity")
+
 
 if __name__ == "__main__":
     unittest.main()

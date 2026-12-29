@@ -30,7 +30,7 @@ import numpy as np
 import xarray as xr
 from scipy.spatial import cKDTree
 
-from ..configure.default_config import DEFAULT_METADATA
+from ..configure.default_config import CINRAD_field_mapping, DEFAULT_METADATA
 
 
 WIND_REFERENCE_NOTES = {
@@ -330,7 +330,16 @@ def _resolve_velocity_field_name(prd, sweep, field_name=None):
     available = set(prd.available_fields(sweep=int(sweep), range_mode="aligned"))
     if field_name is not None:
         if field_name not in available:
+            field_name = {"velocity": "V", "corrected_velocity": "Vc"}.get(field_name, field_name)
+        if field_name not in available:
             raise KeyError("field %s is not available on sweep %s" % (field_name, sweep))
+        # Custom radial velocities are allowed. Spectrum width also has units
+        # of m/s, so a unit check alone cannot identify a velocity field.
+        moment = CINRAD_field_mapping.get(field_name, field_name)
+        if moment not in ("velocity", "corrected_velocity") and (
+            moment in CINRAD_field_mapping.values() or field_name in ("FLAG", "HCL_CONF", "RR")
+        ):
+            raise ValueError("field %s is not radial velocity" % field_name)
         return str(field_name)
     for candidate in ("Vc", "V"):
         if candidate in available:

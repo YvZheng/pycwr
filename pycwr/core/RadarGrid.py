@@ -9,6 +9,10 @@ from .transforms import (
     cartesian_xyz_to_antenna,
 )
 
+# Double-precision roundoff in the projection of a gate or sweep boundary.
+_RANGE_ATOL_M = 1e-9
+_ANGLE_ATOL_DEG = 1e-10
+
 
 def _check_grid(x, y):
     if np.ndim(x) != 2 or np.shape(x) != np.shape(y):
@@ -42,6 +46,14 @@ def _composite(gridder, azimuths, ranges, elevations, values, height, x, y, fill
 
 def _search_right_1d(values, target):
     return int(np.searchsorted(values, target, side="right"))
+
+
+def _bracket(values, target, atol):
+    """Keep the right-hand interval when a projected sample lands on a node."""
+    i = _search_right_1d(values, target + atol)
+    if i and abs(target - values[i - 1]) <= atol:
+        target = values[i - 1]
+    return min(max(i, 1), len(values) - 1), target
 
 
 def _merge_fill_max(base, candidate, fillvalue):
@@ -78,10 +90,10 @@ def _resolve_blind_flags(blind_method):
 def _interp_sweep_sample(azimuth, ranges, values, target_az, target_range, fillvalue, use_nearest_gate):
     if azimuth.size < 2 or ranges.size < 2:
         return fillvalue
-    if target_range > ranges[-1]:
+    if target_range > ranges[-1] + _RANGE_ATOL_M:
         return fillvalue
     if target_range < ranges[0]:
-        if not use_nearest_gate:
+        if not use_nearest_gate and target_range < ranges[0] - _RANGE_ATOL_M:
             return fillvalue
         target_range = ranges[0]
 
@@ -96,11 +108,7 @@ def _interp_sweep_sample(azimuth, ranges, values, target_az, target_range, fillv
     else:
         az_last = azimuth[iaz - 1]
 
-    ir = _search_right_1d(ranges, target_range)
-    if ir <= 0:
-        ir = 1
-    elif ir >= ranges.size:
-        ir = ranges.size - 1
+    ir, target_range = _bracket(ranges, target_range, _RANGE_ATOL_M)
 
     er0 = interp_azimuth(
         az_value,
@@ -286,7 +294,7 @@ def get_CAPPI_xy(vol_azimuth, vol_range, fix_elevation, vol_value, radar_height,
         for iy in range(Ny):
             current_el = Grid_el[ix, iy]
             if fix_elevation.size == 1:
-                if np.abs(current_el - fix_elevation[0]) > max(float(beam_width_deg) * 0.5, 0.1):
+                if np.abs(current_el - fix_elevation[0]) > max(float(beam_width_deg) * 0.5, 0.1) + _ANGLE_ATOL_DEG:
                     continue
                 GridValue[ix, iy] = _interp_sweep_sample(
                     np.asarray(vol_azimuth[0], dtype=np.float64),
@@ -298,20 +306,18 @@ def get_CAPPI_xy(vol_azimuth, vol_range, fix_elevation, vol_value, radar_height,
                     use_nearest_gate,
                 )
                 continue
-            if current_el < fix_elevation[0]:
+            if current_el < fix_elevation[0] - _ANGLE_ATOL_DEG:
                 if not use_lowest_sweep:
                     continue
                 lower_index = 0
                 upper_index = 0
-            elif current_el > fix_elevation[-1]:
+            elif current_el > fix_elevation[-1] + _ANGLE_ATOL_DEG:
                 if not use_highest_sweep:
                     continue
                 lower_index = fix_elevation.size - 1
                 upper_index = lower_index
             else:
-                upper_index = _search_right_1d(fix_elevation, current_el)
-                if upper_index >= fix_elevation.size:
-                    upper_index = fix_elevation.size - 1
+                upper_index, current_el = _bracket(fix_elevation, current_el, _ANGLE_ATOL_DEG)
                 lower_index = upper_index - 1
 
             current_az = Grid_az[ix, iy]

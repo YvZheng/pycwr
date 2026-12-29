@@ -230,22 +230,20 @@ def cartesian_xyz_to_antenna(x, y, z, h, effective_earth_radius=None):
     R = resolve_effective_earth_radius(effective_earth_radius)
     s = np.hypot(x, y)
     dtype = np.result_type(s, z, h, 1.)
-    radar_radius = R + _earth_precision(h)
-    gate_radius = R + _earth_precision(z)
-    phi = _earth_precision(s) / R
-    ranges_sq = radar_radius ** 2 + gate_radius ** 2 - 2 * radar_radius * gate_radius * np.cos(phi)
-    ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        cos_arg = (radar_radius ** 2 + ranges ** 2 - gate_radius ** 2) / (2 * radar_radius * ranges)
-    cos_arg = np.clip(cos_arg, -1.0, 1.0)
-    elevation = (np.arccos(cos_arg) - np.pi / 2) * 180. / np.pi
-
-    # On the vertical through the radar the cosine rule is ill-conditioned.
+    # Promote before subtracting integer heights. Directly above the radar,
+    # identical input heights should still describe the same point.
+    dz = np.subtract(z, h, dtype=np.result_type(dtype, np.float64))
     vertical = s == 0
     if np.any(vertical):
-        dz = np.subtract(z, h, dtype=dtype)
-        ranges = np.where(vertical, np.abs(dz), ranges)[()]
-        elevation = np.where(vertical, np.where(dz == 0, np.nan, np.sign(dz) * 90.), elevation)[()]
+        dz = np.where(vertical, np.subtract(z, h, dtype=dtype), dz)[()]
+
+    # The half-angle form of 1 - cos(s/R) preserves sub-metre separations.
+    diameter = 2 * (R + _earth_precision(z))
+    drop = diameter * np.sin(_earth_precision(s) / (2 * R)) ** 2
+    ranges = np.sqrt(dz * dz + 2 * (R + _earth_precision(h)) * drop)
+    along = np.sqrt(np.maximum(drop * (diameter - drop), 0.))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        elevation = np.rad2deg(np.arctan((dz - drop) / along))
 
     azimuth = _azimuth(x, y)
     return azimuth, ranges.astype(dtype, copy=False), elevation.astype(dtype, copy=False)
@@ -261,13 +259,14 @@ def cartesian_xy_elevation_to_range_z(x, y, elevation, h, effective_earth_radius
     dtype = np.result_type(s, np.asarray(elevation), h, 1.)
     el = np.deg2rad(_earth_precision(elevation))
     phi = _earth_precision(s) / R
-    denom = np.cos(phi) - np.sin(phi) * np.tan(el)
+    sin_phi = np.sin(phi)
+    rise = sin_phi * np.tan(el)
+    denom = np.cos(phi) - rise
     radar_radius = R + _earth_precision(h)
     with np.errstate(invalid="ignore", divide="ignore"):
         Rp = np.divide(radar_radius, denom)
     z = Rp - R
-    ranges_sq = radar_radius ** 2 + (R + z) ** 2 - 2 * radar_radius * (R + z) * np.cos(phi)
-    ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
+    ranges = np.abs(Rp) * np.sqrt(sin_phi * sin_phi + rise * rise)
     az = _azimuth(x, y)
     return az, ranges.astype(dtype, copy=False), z.astype(dtype, copy=False)
 
@@ -276,7 +275,12 @@ cartesian_to_antenna_cwr = cartesian_xy_elevation_to_range_z
 
 def _azimuth(x, y):
     """Compute azimuth from Cartesian x/y offsets relative to the radar."""
-    az = np.mod(np.pi / 2 - np.arctan2(y, x), 2 * np.pi)
+    az = np.pi / 2 - np.arctan2(y, x)
+    # atan2 limits the interval to [-pi/2, 3*pi/2]. Only one turn is needed.
+    if type(az) is np.ndarray:
+        np.add(az, 2 * np.pi, out=az, where=az < 0)
+    else:
+        az = np.mod(az, 2 * np.pi)
     return np.rad2deg(az)
 
 def antenna_vectors_to_cartesian_cwr(ranges, azimuths, elevations, h=0, edges=False,

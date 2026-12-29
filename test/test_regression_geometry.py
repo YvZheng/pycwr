@@ -8,6 +8,58 @@ def _angle_diff_deg(a, b):
 
 
 class GeometryRoundTripTests(unittest.TestCase):
+    def test_azimuth_wrap_matches_modulo_and_preserves_masks(self):
+        from pycwr.core.RadarGrid import xy_to_azimuth
+
+        for dtype in (np.float32, np.float64):
+            x = np.array([-1., -0., 0., 1., np.nan], dtype=dtype)
+            y = x[:, None]
+            expected = np.rad2deg(np.mod(np.pi / 2 - np.arctan2(y, x), 2 * np.pi))
+            actual = xy_to_azimuth(x, y)
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(actual.dtype, expected.dtype)
+            masked = np.ma.masked_invalid(x)
+            np.testing.assert_array_equal(xy_to_azimuth(masked, 1.).mask, masked.mask)
+            self.assertTrue(np.isscalar(xy_to_azimuth(dtype(0), dtype(1))))
+
+    def test_near_radar_inverse_resolves_short_arcs(self):
+        from pycwr.core import RadarGrid
+
+        radius, h = 6371000., 138.8
+        # Equal heights give a chord, a horizontal beam gives a tangent.
+        offsets = np.array([.001, .05, .1, 1., 30., 250., 460000.])
+        phi = offsets / radius
+        _, slant, tilt = RadarGrid.cartesian_to_antenna(offsets, 0., h, h, radius)
+        np.testing.assert_allclose(slant, 2 * (radius + h) * np.sin(phi / 2), rtol=1e-12)
+        np.testing.assert_allclose(tilt, -np.rad2deg(phi / 2), atol=1e-12)
+        _, slant, _ = RadarGrid.xye_to_antenna(offsets, 0., 0., h, radius)
+        np.testing.assert_allclose(slant, (radius + h) * np.tan(phi), rtol=1e-12)
+
+    def test_cython_near_radar_inverse(self):
+        try:
+            from pycwr.core import RadarGridC
+        except ImportError:
+            self.skipTest("RadarGridC extension is not available")
+
+        for x in (.001, .05, .1, 1., 30., 250.):
+            phi = x / 6371000.
+            _, slant, tilt = RadarGridC.cartesian_to_antenna(x, 0., 0., 0., 6371000.)
+            self.assertAlmostEqual(slant, 2 * 6371000. * np.sin(phi / 2), places=11)
+            self.assertAlmostEqual(tilt, -np.rad2deg(phi / 2), places=11)
+            _, slant, _ = RadarGridC.xye_to_antenna(x, 0., 0., 0., 6371000.)
+            self.assertAlmostEqual(slant, 6371000. * np.tan(phi), places=11)
+        self.assertEqual(RadarGridC.cartesian_to_antenna(0., 0., 0., 0.)[1:], (0., 0.))
+
+    def test_height_difference_does_not_overflow_integer_inputs(self):
+        from pycwr.core.transforms import cartesian_xyz_to_antenna
+
+        for dtype in (np.uint16, np.uint32, np.int16):
+            z = np.array([np.iinfo(dtype).min, 100, 200, 300], dtype=dtype)
+            expected = cartesian_xyz_to_antenna(1000., 0., z.astype(float), 200.)
+            for h in (200, dtype(200)):
+                actual = cartesian_xyz_to_antenna(1000., 0., z, h)
+                np.testing.assert_equal(actual[1:], expected[1:])
+
     def test_vertical_inverse_uses_height_difference(self):
         from pycwr.core.transforms import cartesian_xyz_to_antenna
 

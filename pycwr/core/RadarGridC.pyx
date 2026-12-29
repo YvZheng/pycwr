@@ -1,13 +1,15 @@
-from libc.math cimport sin, cos, asin, acos, tan, atan2, sqrt, fabs, isfinite, NAN
+from libc.math cimport sin, cos, asin, tan, atan2, sqrt, fabs, isfinite, NAN
 import numpy as np
 cimport numpy as cnp
 import cython
-from .RadarGrid import _check_grid, _check_sweep, _check_volume, _composite
+from .RadarGrid import _check_grid, _check_sweep, _check_volume, _composite, _RANGE_ATOL_M, _ANGLE_ATOL_DEG
 
 cdef double PI = 3.141592653589793
 cdef double DEG2RAD = PI / 180.0
 cdef double RAD2DEG = 180.0 / PI
 cdef double DEFAULT_EFFECTIVE_EARTH_RADIUS = 8494666.6666666661
+cdef double RANGE_ATOL = _RANGE_ATOL_M
+cdef double ANGLE_ATOL = _ANGLE_ATOL_DEG
 
 
 cdef inline double _resolve_effective_earth_radius(object effective_earth_radius):
@@ -50,6 +52,13 @@ cdef inline int _search_right_1d(const cnp.float64_t[:] values, double target) n
         else:
             lo = mid + 1
     return <int>lo
+
+
+cdef inline int _bracket(const cnp.float64_t[:] values, double* target, double atol) noexcept nogil:
+    cdef int i = _search_right_1d(values, target[0] + atol)
+    if i and fabs(target[0] - values[i - 1]) <= atol:
+        target[0] = values[i - 1]
+    return min(max(i, 1), values.shape[0] - 1)
 
 
 cdef inline int _resolve_blind_code(object blind_method):
@@ -111,10 +120,10 @@ cdef inline void _xye_to_antenna_impl(
     cdef double theta_e = elevation * DEG2RAD
     cdef double sin_phi = sin(phi)
     cdef double cos_phi = cos(phi)
-    cdef double denom = cos_phi - sin_phi * tan(theta_e)
+    cdef double rise = sin_phi * tan(theta_e)
+    cdef double denom = cos_phi - rise
     cdef double radar_radius = effective_earth_radius + h
     cdef double gate_radius
-    cdef double ranges_sq
 
     azimuth[0] = _azimuth_from_xy(x, y)
     if denom == 0.0:
@@ -124,10 +133,7 @@ cdef inline void _xye_to_antenna_impl(
 
     gate_radius = radar_radius / denom
     z[0] = gate_radius - effective_earth_radius
-    ranges_sq = radar_radius * radar_radius + gate_radius * gate_radius - 2.0 * radar_radius * gate_radius * cos_phi
-    if ranges_sq < 0.0:
-        ranges_sq = 0.0
-    ranges[0] = sqrt(ranges_sq)
+    ranges[0] = fabs(gate_radius) * sqrt(sin_phi * sin_phi + rise * rise)
 
 
 cdef inline void _cartesian_to_antenna_impl(
@@ -141,21 +147,18 @@ cdef inline void _cartesian_to_antenna_impl(
     double* elevation,
 ) noexcept nogil:
     cdef double s = _xy_norm(x, y)
-    cdef double phi = s / effective_earth_radius
-    cdef double radar_radius = effective_earth_radius + h
-    cdef double gate_radius = effective_earth_radius + z
-    cdef double ranges_sq = radar_radius * radar_radius + gate_radius * gate_radius - 2.0 * radar_radius * gate_radius * cos(phi)
-    cdef double cos_arg
+    # Resolve the chord in the radar's tangent frame, as in transforms.py.
+    cdef double half = s / (2.0 * effective_earth_radius)
+    cdef double sin_half = sin(half)
+    cdef double chord = 2.0 * (effective_earth_radius + z) * sin_half
+    cdef double along = chord * cos(half)
+    cdef double up = (z - h) - chord * sin_half
 
-    if ranges_sq < 0.0:
-        ranges_sq = 0.0
-    ranges[0] = sqrt(ranges_sq)
+    ranges[0] = sqrt(along * along + up * up)
     if ranges[0] == 0.0:
         elevation[0] = 0.0
     else:
-        cos_arg = _clip_unit((radar_radius * radar_radius + ranges_sq - gate_radius * gate_radius) /
-                             (2.0 * radar_radius * ranges[0]))
-        elevation[0] = (acos(cos_arg) - PI / 2.0) * RAD2DEG
+        elevation[0] = atan2(up, fabs(along)) * RAD2DEG
     azimuth[0] = _azimuth_from_xy(x, y)
 
 
@@ -273,10 +276,10 @@ cdef inline double _interp_sweep_sample(
     cdef double er1
     if naz < 2 or nrange < 2:
         return fillvalue
-    if r_value > range_view[nrange - 1]:
+    if r_value > range_view[nrange - 1] + RANGE_ATOL:
         return fillvalue
     if r_value < range_view[0]:
-        if not use_nearest_gate:
+        if not use_nearest_gate and r_value < range_view[0] - RANGE_ATOL:
             return fillvalue
         r_value = range_view[0]
 
@@ -289,11 +292,7 @@ cdef inline double _interp_sweep_sample(
     else:
         az_last = azimuth_view[iaz - 1]
 
-    ir = _search_right_1d(range_view, r_value)
-    if ir <= 0:
-        ir = 1
-    elif ir >= nrange:
-        ir = nrange - 1
+    ir = _bracket(range_view, &r_value, RANGE_ATOL)
 
     er0 = _interp_linear(az_value, az_last, azimuth_view[iaz], value_view[iaz - 1, ir - 1], value_view[iaz, ir - 1], fillvalue)
     er1 = _interp_linear(az_value, az_last, azimuth_view[iaz], value_view[iaz - 1, ir], value_view[iaz, ir], fillvalue)
@@ -415,7 +414,7 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
         for iy in range(Ny):
             _cartesian_to_antenna_impl(grid_x_view[ix, iy], grid_y_view[ix, iy], level_height, radar_height, radius, &az, &r, &el)
             if Ne == 1:
-                if fabs(el - elevation_view[0]) > beam_half:
+                if fabs(el - elevation_view[0]) > beam_half + ANGLE_ATOL:
                     continue
                 azimuth_0 = vol_azimuth[0]
                 range_0_view = vol_range[0]
@@ -430,20 +429,18 @@ def get_CAPPI_xy(vol_azimuth, vol_range, cnp.ndarray[cnp.float64_t, ndim=1] fix_
                     use_nearest_gate,
                 )
                 continue
-            if el < elevation_view[0]:
+            if el < elevation_view[0] - ANGLE_ATOL:
                 if not use_lowest_sweep:
                     continue
                 lower_index = 0
                 upper_index = 0
-            elif el > elevation_view[Ne - 1]:
+            elif el > elevation_view[Ne - 1] + ANGLE_ATOL:
                 if not use_highest_sweep:
                     continue
                 lower_index = Ne - 1
                 upper_index = lower_index
             else:
-                ie = _search_right_1d(elevation_view, el)
-                if ie >= Ne:
-                    ie = Ne - 1
+                ie = _bracket(elevation_view, &el, ANGLE_ATOL)
                 lower_index = ie - 1
                 upper_index = ie
 

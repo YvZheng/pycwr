@@ -9,6 +9,52 @@ import numpy as np
 
 
 class RadarGridConsistencyTests(unittest.TestCase):
+    def test_missing_gate_uses_same_side_after_projection(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        # At an internal node searchsorted(side="right") chooses the next
+        # interval. A missing node must not switch neighbours due to roundoff.
+        az = np.array([0., 180.])
+        gates = np.array([1500., 1750., 2000.])
+        field = np.tile([39.5, -999., -26.], (2, 1))
+        ranges = np.array([[1749.99, 1750. - 2e-12, 1750., 1750. + 2e-12, 1750.01]])
+        x, y, _ = RadarGrid.antenna_to_cartesian(ranges, 0., 1.5, 299.)
+        for backend in (RadarGrid, RadarGridC):
+            actual = backend.ppi_to_grid(az, gates, 1.5, field, 299., x, y, -999.)
+            np.testing.assert_allclose(actual, [[39.5, -26., -26., -26., -26.]])
+
+    def test_range_endpoints_survive_projection_roundoff(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        az = np.array([0., 180.])
+        gates = np.array([75., 72975.])
+        field = np.array([[10., 20.], [10., 20.]])
+        tilt = 2.7899999618530273  # ZG170, second recorded sweep
+        distances = np.array([[74.99, 75., 72975., 72975.01]])
+        x, y, _ = RadarGrid.antenna_to_cartesian(distances, 0., tilt, 100.)
+        for backend in (RadarGrid, RadarGridC):
+            actual = backend.ppi_to_grid(az, gates, tilt, field, 100., x, y, -999.)
+            np.testing.assert_allclose(actual, [[-999., 10., 20., -999.]])
+
+    def test_cappi_sweep_edge_roundoff_and_half_beam(self):
+        from pycwr.core import RadarGrid, RadarGridC
+
+        az = np.array([0., 180.])
+        gates = np.array([500., 1500.])
+        field = np.full((2, 2), 10.)
+        x, y = np.array([[1000.]]), np.array([[0.]])
+        for backend in (RadarGrid, RadarGridC):
+            el = backend.cartesian_to_antenna(1000., 0., 50., 0.)[2]
+            for offset, expected in [(1e-14, 10.), (1e-5, -999.)]:
+                for sign in (-1., 1.):
+                    edge = el + sign * offset
+                    for angles in ([edge + sign * .5], sorted([edge, edge + sign])):
+                        n = len(angles)
+                        actual = backend.get_CAPPI_xy(
+                            [az] * n, [gates] * n, np.array(angles), [field] * n,
+                            0., x, y, 50., -999.)
+                        np.testing.assert_allclose(actual, [[expected]])
+
     def test_immutable_range_and_radar_inputs(self):
         from pycwr.core import RadarGrid, RadarGridC
 

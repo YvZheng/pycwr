@@ -11,7 +11,7 @@ from packaging.version import Version
 
 
 def expected_targets():
-    interpreters = ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314")
+    interpreters = ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
     platforms = ("manylinux_x86_64", "manylinux_aarch64", "macosx_x86_64", "macosx_arm64",
                  "win_amd64", "win_arm64")
     return {

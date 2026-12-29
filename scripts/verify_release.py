@@ -1,9 +1,9 @@
 """Check all native distribution tags before any release or upload."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 from pathlib import Path
-import sys
 import zipfile
 
 from packaging.utils import parse_sdist_filename, parse_wheel_filename
@@ -30,9 +30,13 @@ def platform_family(tag):
     raise ValueError(f"Unexpected platform tag {tag}")
 
 
-def verify(directory, release_version):
+def verify(directory, release_version, *, defer_macos_arm64=False):
     paths = sorted(directory.iterdir())
     expected = expected_targets()
+    if defer_macos_arm64:
+        if release_version != "1.1.0":
+            raise ValueError("Staged Apple silicon uploads apply only to 1.1.0")
+        expected = {target for target in expected if target[1] != "macosx_arm64"}
     seen = set()
     sources = []
     extensions = ["pycwr/core/RadarGridC"]
@@ -68,4 +72,8 @@ def verify(directory, release_version):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("release_version")
+    parser.add_argument("--defer-macos-arm64", action="store_true")
+    verify(**vars(parser.parse_args()))

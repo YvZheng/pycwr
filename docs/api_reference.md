@@ -1,6 +1,6 @@
 # pycwr API Reference
 
-This guide covers the published pycwr 1.0.10 APIs and marks features in development for 1.1.0. Follow the [quickstart](../README.md#5-minute-quickstart) to download the ZG170 sample and run the examples in its directory. See also [tests by workflow](../test/README.md).
+This guide covers pycwr 1.1.0. Follow the [quickstart](../README.md#5-minute-quickstart) to download the ZG170 sample and run the examples in its directory. See also [tests by workflow](../test/README.md).
 
 See the [validation report in Chinese](releases/1.1.0-validation-cn.md) for changes to sweep pairing, range coordinates and unknown sites relative to pycwr 1.0.9.
 
@@ -34,19 +34,19 @@ Fields in `radar.fields[i]` share an aligned range grid. With `range_mode=None`,
 
 - Pass `"aligned"` for gate-by-gate comparisons across fields or to reproduce historical products.
 - Pass `"native"` for full reflectivity coverage. Inspect the last gate with `field.range[-1].item()` in metres.
-- A PRD has already paired split sweeps and matched azimuths. Here `native` describes the range axis. To preserve physical sweep order and ray counts, use the development array readers.
+- A PRD has already paired split sweeps and matched azimuths. Here `native` describes the range axis. To preserve physical sweep order and ray counts, use the array readers.
 
 ### Optional dependencies
 
-The base package supports readers, geometry, interpolation, QC, classification, wind retrieval and NetCDF product export. In a clean 1.1.0 development install, xarray uses SciPy to write NetCDF3. Install `".[netcdf]"` for NetCDF4, compression, groups or variables that require 64-bit integer storage. The `full` extra includes this backend. For plotting, mapping, the web viewer or external Py-ART and xradar integration, see [Installation](../README.md#installation).
+The base package supports readers, geometry, interpolation, QC, classification, wind retrieval and NetCDF product export. In a clean 1.1.0 install, xarray uses SciPy to write NetCDF3. Install `".[netcdf]"` for NetCDF4, compression, groups or variables that require 64-bit integer storage. The `full` extra includes this backend. For plotting, mapping, the web viewer or external Py-ART and xradar integration, see [Installation](../README.md#installation).
 
-**1.1.0 development version.** Run `python -m pip install ".[fast]"` from the repository root to add optional `indexed-bzip2` acceleration for full volumes. The base installation also supports bzip2. Volume reads use at most four worker threads by default. Set the environment variable `PYCWR_NUM_THREADS` to a positive integer to choose the limit, for example `1` when processing several files concurrently. Wind and network workflows have separate process settings.
+**1.1.0 release.** Run `python -m pip install ".[fast]"` from the repository root to add optional `indexed-bzip2` acceleration for full volumes. The base installation also supports bzip2. Volume reads use at most four worker threads by default. Set the environment variable `PYCWR_NUM_THREADS` to a positive integer to choose the limit, for example `1` when processing several files concurrently. Wind and network workflows have separate process settings.
 
 ## `pycwr.io`
 
 ### Recommended reader `read_auto`
 
-In the 1.1.0 development version, `pycwr.read_auto` and `pycwr.io.read_auto` refer to the same function. The [timing and validation report](releases/1.1.0-io-cn.md) uses pycwr 1.0.9 as the baseline.
+In the 1.1.0 release, `pycwr.read_auto` and `pycwr.io.read_auto` refer to the same function. The [timing and validation report](releases/1.1.0-io-cn.md) uses pycwr 1.0.9 as the baseline.
 
 `read_auto(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None)` detects the file family and returns a `pycwr.core.NRadar.PRD`.
 
@@ -58,9 +58,9 @@ radar = read_auto(path)
 print(radar.summary())
 ```
 
-Use degrees for longitude and latitude overrides, metres for altitude and effective Earth radius. Keep the station ID in SAB filenames because SAB lacks site coordinates. In the 1.1.0 development version an unknown or missing ID produces an `Unknown` site, with `NaN` for the frequency and unspecified site values. The reader warns when location is incomplete. Before geographic operations, reread the file with verified `station_lon`, `station_lat` and `station_alt`.
+Use degrees for longitude and latitude overrides, metres for altitude and effective Earth radius. Keep the station ID in SAB filenames because SAB lacks site coordinates. In the 1.1.0 release an unknown or missing ID produces an `Unknown` site, with `NaN` for the frequency and unspecified site values. The reader warns when location is incomplete. Before geographic operations, reread the file with verified `station_lon`, `station_lat` and `station_alt`.
 
-### Native NumPy arrays (1.1.0 development version)
+### Native NumPy arrays (1.1.0 release)
 
 These functions support fixed-record SAB and standard WSR-98D PPI base data. Import them from `pycwr` or `pycwr.io`.
 
@@ -91,7 +91,7 @@ for index, fields in enumerate(pycwr.iter_sweeps(path, fields=["dBZ", "V"])):
 - Paths and seekable binary streams accept plain files, gzip, bzip2 or
   single-file ZIP archives. On close the reader restores the stream cursor. Compressed SAB requires full decompression.
 
-### Sites and source flags (1.1.0 development version)
+### Sites and source flags (1.1.0 release)
 
 Check `radar.metadata["original_container"]` for `CINRAD/SAB` or `WSR98D`. Legacy SA and SB records contain 2432 bytes per ray. Legacy CB records contain 4132. A CB radar can also produce WSR-98D files, as in the public Xi’an samples. Z9240 has `SC` in its filename and uses 3132-byte SAB records. Use `read_auto` to distinguish this layout from SC/CD 1.0. See the [base data guide](radar_data_cn.md).
 
@@ -112,7 +112,7 @@ They return the same `PRD` object type as `read_auto`.
 
 ### Writers
 
-`radar.to_wsr98d(filename)` exports a PPI volume as WSR-98D base data. The **1.1.0 development version** enables compression with a `.bz2` suffix or `compression="bz2"`. Set `compresslevel` from 1 to 9 (default 9). Existing files are protected by default. For an unlisted SAB site supply its location when reading. Pass `frequency` in GHz when the frequency is unknown. Provide `site_code` to avoid writing the fallback `Z0000` for a missing site ID.
+`radar.to_wsr98d(filename)` exports a PPI volume as WSR-98D base data. The **1.1.0 release** enables compression with a `.bz2` suffix or `compression="bz2"`. Set `compresslevel` from 1 to 9 (default 9). Existing files are protected by default. For an unlisted SAB site supply its location when reading. Pass `frequency` in GHz when the frequency is unknown. Provide `site_code` to avoid writing the fallback `Z0000` for a missing site ID.
 
 The development writer defaults to `range_mode="native"` and uses the selected fields to determine each sweep’s gate spacing. WSR-98D stores one log spacing and one Doppler spacing per sweep. If fields in the same group have incompatible grids, write them separately or pass `range_mode="aligned"`. The latter omits observations outside the aligned range. Corrected fields retain their own range axes and masks.
 
@@ -122,7 +122,7 @@ restored = read_auto("volume.bin.bz2")
 print(restored.available_fields())
 ```
 
-In the **1.1.0 development version**, call `radar.to_sab(path, radar_type="SB")` or `pycwr.io.write_sab(radar, path, radar_type="SB")` for legacy SA, SB and CB records. Select reflectivity, the velocity and width pair, or all three from a PPI volume. The layout must represent the native gate spacing and values exactly. Missing data become code 0 and folded gates retain code 1. Codes 2 and 4 raise an error. A `.bz2` suffix enables compression. Keep the site code in the output filename.
+In the **1.1.0 release**, call `radar.to_sab(path, radar_type="SB")` or `pycwr.io.write_sab(radar, path, radar_type="SB")` for legacy SA, SB and CB records. Select reflectivity, the velocity and width pair, or all three from a PPI volume. The layout must represent the native gate spacing and values exactly. Missing data become code 0 and folded gates retain code 1. Codes 2 and 4 raise an error. A `.bz2` suffix enables compression. Keep the site code in the output filename.
 
 NEXRAD Level II is export-only. Prefer MSG31. MSG1 requires `dBZ`, `V` and `W` and cannot store site coordinates. When the data exceed the fixed MSG1 record size, the development version warns about truncated gates. To preserve coverage, use MSG31 and check the result. This example reads the archive with external Py-ART.
 
@@ -265,7 +265,7 @@ Returns or applies an azimuth-sorted view.
 
 `radar.fields[i]` contains fields on a common Doppler grid. Use that grid to pair reflectivity with velocity gate by gate or reproduce historical products. By default `get_sweep_field(i, "dBZ")` and reflectivity products use native reflectivity ranges where available.
 
-In the **1.1.0 development version**, a coarser reflectivity grid can extend farther even when it contains fewer gates. In the [Z9200 sample](https://raw.githubusercontent.com/eastwind2000/radar_analysis/a251c222b6fa28ac482da3c795808934bf511320/data/Z_RADR_I_Z9200_20140508123000_O_DOR_SA_CAP.bin), the lowest PRD sweep reaches 460 km at 1 km spacing for native reflectivity and 230 km at 250 m spacing for velocity. Compare the final range coordinates in metres.
+In the **1.1.0 release**, a coarser reflectivity grid can extend farther even when it contains fewer gates. In the [Z9200 sample](https://raw.githubusercontent.com/eastwind2000/radar_analysis/a251c222b6fa28ac482da3c795808934bf511320/data/Z_RADR_I_Z9200_20140508123000_O_DOR_SA_CAP.bin), the lowest PRD sweep reaches 460 km at 1 km spacing for native reflectivity and 230 km at 250 m spacing for velocity. Compare the final range coordinates in metres.
 
 
 
@@ -358,7 +358,7 @@ Common object methods:
 - `radar.to_pyart_radar(...)`
 - `radar.to_xradar(...)`
 - `radar.to_wsr98d(...)`
-- `radar.to_sab(...)` (1.1.0 development version)
+- `radar.to_sab(...)` (1.1.0 release)
 - `radar.to_nexrad_level2_msg31(...)`
 - `radar.to_nexrad_level2_msg1(...)`
 - `radar.product.to_netcdf("products.nc")`
@@ -406,7 +406,7 @@ For `plot_ppi_map`, pass `extent=(west, east, south, north)` in degrees. The leg
 
 For a new wind retrieval, select `field="V"` or `field="Vc"`. VVP defaults to sweep 0. With `plot_vvp(radar, retrieval=result, background_field="dBZ")` the background follows `result.attrs["sweep"]`. An explicit conflicting sweep raises a warning. Supplying a retrieval or profile skips the fit.
 
-### Color scales and flags (1.1.0 development version)
+### Color scales and flags (1.1.0 release)
 
 `pycwr.draw.get_color_scale("V")` returns an independent scale. Use its `cmap` and `norm` together, or call `rgba(values, below_threshold=low, range_folded=rf, bytes=True)` for per-gate RGBA. Boolean masks must match the data shape.
 
@@ -636,7 +636,7 @@ profile = radar.retrieve_vwp(sweeps=[0, 1, 2], max_range_km=40.0, height_step=50
 plot_wind_profile(profile, show=True)
 ```
 
-### Network data export (1.1.0 development version)
+### Network data export (1.1.0 release)
 
 This example exercises the network API with one ZG170 file. To add radars, pass one directory per station in `radar_dirs` and choose a filename `pattern` that matches all stations. Set `plot=False` to save data only. The `plot_overview=False` setting disables just the coverage overview.
 

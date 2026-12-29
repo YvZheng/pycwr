@@ -1,6 +1,6 @@
 # pycwr 接口参考
 
-本文覆盖 pycwr 1.0.10 的常用接口，并单独标出 1.1.0 开发版的功能。可从[快速上手](../README_CN.md#5-分钟上手)下载 ZG170 样本，在样本目录运行示例。另见[按功能整理的测试](../test/README.md)。
+本文介绍 pycwr 1.1.0 的常用接口。可从[快速上手](../README_CN.md#5-分钟上手)下载 ZG170 样本，在样本目录运行示例。另见[按功能整理的测试](../test/README.md)。
 
 [开发版验证报告](releases/1.1.0-validation-cn.md)说明了与 pycwr 1.0.9 的差异，包括分离扫描配对、距离轴和未知站点的处理。
 
@@ -37,15 +37,15 @@
 
 ### 可选依赖
 
-基础安装支持读取、几何、插值、质控、分类、风场反演和 NetCDF 产品写出。全新安装 1.1.0 开发版核心包时，xarray 通过 SciPy 写出 NetCDF3。需要 NetCDF4、压缩、分组或 64 位整数存储时，请安装 `".[netcdf]"`。`full` 也包含此后端。绘图、地图、Web 查看器和外部 Py-ART、xradar 互操作请参考[安装说明](../README_CN.md#安装)。
+基础安装支持读取、几何、插值、质控、分类、风场反演和 NetCDF 产品写出。全新安装 1.1.0核心包时，xarray 通过 SciPy 写出 NetCDF3。需要 NetCDF4、压缩、分组或 64 位整数存储时，请安装 `".[netcdf]"`。`full` 也包含此后端。绘图、地图、Web 查看器和外部 Py-ART、xradar 互操作请参考[安装说明](../README_CN.md#安装)。
 
-**1.1.0 开发版**可在仓库根目录运行 `python -m pip install ".[fast]"`，安装可选的 `indexed-bzip2` 以加速整卷解压。基础安装也可以读取 bzip2 文件。单卷读取默认最多使用 4 个工作线程。可将环境变量 `PYCWR_NUM_THREADS` 设为正整数以指定上限，例如外层已并发处理多个文件时设为 `1`。风场与组网的进程数由各自的接口控制。
+**1.1.0**可在仓库根目录运行 `python -m pip install ".[fast]"`，安装可选的 `indexed-bzip2` 以加速整卷解压。基础安装也可以读取 bzip2 文件。单卷读取默认最多使用 4 个工作线程。可将环境变量 `PYCWR_NUM_THREADS` 设为正整数以指定上限，例如外层已并发处理多个文件时设为 `1`。风场与组网的进程数由各自的接口控制。
 
 ## `pycwr.io`
 
 ### 推荐入口 `read_auto`
 
-1.1.0 开发版的 `pycwr.read_auto` 与 `pycwr.io.read_auto` 指向同一个函数。读取真实样本的[整卷耗时和数值核对](releases/1.1.0-io-cn.md)以 pycwr 1.0.9 为基线。
+1.1.0的 `pycwr.read_auto` 与 `pycwr.io.read_auto` 指向同一个函数。读取真实样本的[整卷耗时和数值核对](releases/1.1.0-io-cn.md)以 pycwr 1.0.9 为基线。
 
 `read_auto(filename, station_lon=None, station_lat=None, station_alt=None, effective_earth_radius=None)` 识别文件格式并返回 `pycwr.core.NRadar.PRD`。
 
@@ -57,9 +57,9 @@ radar = read_auto(path)
 print(radar.summary())
 ```
 
-经纬度覆盖值用度，海拔和有效地球半径用米。SAB 文件没有站点坐标，请保留文件名中的站号。1.1.0 开发版中，缺失或未知站号会使站名显示为 `Unknown`，频率和未指定的位置参数为 `NaN`。位置不完整会触发警告。使用地理坐标前，请用核实后的 `station_lon`、`station_lat` 和 `station_alt` 重读文件。
+经纬度覆盖值用度，海拔和有效地球半径用米。SAB 文件没有站点坐标，请保留文件名中的站号。1.1.0中，缺失或未知站号会使站名显示为 `Unknown`，频率和未指定的位置参数为 `NaN`。位置不完整会触发警告。使用地理坐标前，请用核实后的 `station_lon`、`station_lat` 和 `station_alt` 重读文件。
 
-### 原始扫描层数组（1.1.0 开发版）
+### 原始扫描层数组（1.1.0）
 
 以下接口支持固定记录 SAB 和标准 WSR-98D PPI 基数据，可从 `pycwr` 或 `pycwr.io` 导入。
 
@@ -79,7 +79,7 @@ for index, fields in enumerate(pycwr.iter_sweeps(path, fields=["dBZ", "V"])):
 - `iter_sweeps` 每层返回一个字典。省略 `fields` 可读全部已识别字段。本层缺少的字段会被省略，可能得到空字典。提前结束时请关闭迭代器。
 - 输入可以是路径或可定位的二进制流。两者都支持普通文件、gzip、bzip2 和单文件 ZIP。读取器关闭时会恢复传入流的原位置。压缩 SAB 需要完整解压。
 
-### 站点与原始标志（1.1.0 开发版）
+### 站点与原始标志（1.1.0）
 
 `radar.metadata["original_container"]` 可区分 `CINRAD/SAB` 和 `WSR98D`。固定记录的 SA、SB 为 2432 字节，CB 为 4132 字节。西安 CB 站的公开样本采用 WSR-98D。Z9240 文件名中有 `SC`，实际采用 3132 字节的 SAB 记录。用 `read_auto` 区分该布局和 SC/CD 1.0。详见[基数据读写指南](radar_data_cn.md)。
 
@@ -100,7 +100,7 @@ read_PA(...)
 
 ### 写出接口
 
-`radar.to_wsr98d(filename)` 将 PPI 体扫写成 WSR-98D 基数据。**1.1.0 开发版**支持用 `.bz2` 后缀或 `compression="bz2"` 启用压缩，`compresslevel` 为 1–9，默认 9。已有文件默认受保护。对站表中没有的 SAB，请在读取时补全位置。若频率未知，导出时必须传入实际的 `frequency`（GHz）。建议同时提供 `site_code`，否则缺失的站号会写成 `Z0000`。
+`radar.to_wsr98d(filename)` 将 PPI 体扫写成 WSR-98D 基数据。**1.1.0**支持用 `.bz2` 后缀或 `compression="bz2"` 启用压缩，`compresslevel` 为 1–9，默认 9。已有文件默认受保护。对站表中没有的 SAB，请在读取时补全位置。若频率未知，导出时必须传入实际的 `frequency`（GHz）。建议同时提供 `site_code`，否则缺失的站号会写成 `Z0000`。
 
 开发版 `to_wsr98d` 默认 `range_mode="native"`，按实际导出的字段确定每层门距。文件每层只能表示一组强度门距和一组多普勒门距。若同组字段网格冲突，分开写出或传入 `range_mode="aligned"`。后者会舍去对齐范围外的观测。订正场按其自身距离轴和缺测掩码写出。
 
@@ -110,7 +110,7 @@ restored = read_auto("volume.bin.bz2")
 print(restored.available_fields())
 ```
 
-**1.1.0 开发版**可用 `radar.to_sab(path, radar_type="SB")` 或 `pycwr.io.write_sab(radar, path, radar_type="SB")` 写出 SA、SB 或 CB 固定记录。支持 PPI 的反射率、成对的速度与谱宽，或三者一起。原生库距和物理值必须能按目标布局准确编码。普通缺测写成码 0，距离折叠写成码 1，无法存入的码 2、4 会触发报错。支持 `.bz2`，输出文件名应保留站号。
+**1.1.0**可用 `radar.to_sab(path, radar_type="SB")` 或 `pycwr.io.write_sab(radar, path, radar_type="SB")` 写出 SA、SB 或 CB 固定记录。支持 PPI 的反射率、成对的速度与谱宽，或三者一起。原生库距和物理值必须能按目标布局准确编码。普通缺测写成码 0，距离折叠写成码 1，无法存入的码 2、4 会触发报错。支持 `.bz2`，输出文件名应保留站号。
 
 NEXRAD Level II 仅支持导出。建议优先使用 MSG31。MSG1 需要 `dBZ`、`V` 和 `W`，无法记录完整的站点经纬高。数据超出 MSG1 固定记录容量时，开发版会警告并截断距离库。需保留完整探测距离时请改用 MSG31 并核对回读结果。下例使用外部 Py-ART 回读。
 
@@ -252,7 +252,7 @@ radar.get_sweep_field(
 
 `radar.fields[i]` 中的各字段使用同一套多普勒距离库。要逐库配对反射率和速度，或复现历史产品，选 `aligned`。默认的 `get_sweep_field(i, "dBZ")` 和反射率产品优先使用可用的原生距离库。
 
-**1.1.0 开发版**会保留库数较少但覆盖更远的反射率。例如 [Z9200 样本](https://raw.githubusercontent.com/eastwind2000/radar_analysis/a251c222b6fa28ac482da3c795808934bf511320/data/Z_RADR_I_Z9200_20140508123000_O_DOR_SA_CAP.bin)的最低层原生反射率有 460 个 1 千米距离库，末端为 460 千米。速度有 920 个 250 米距离库，末端为 230 千米。可以直接核对两个字段最后一库的距离，单位为米。
+**1.1.0**会保留库数较少但覆盖更远的反射率。例如 [Z9200 样本](https://raw.githubusercontent.com/eastwind2000/radar_analysis/a251c222b6fa28ac482da3c795808934bf511320/data/Z_RADR_I_Z9200_20140508123000_O_DOR_SA_CAP.bin)的最低层原生反射率有 460 个 1 千米距离库，末端为 460 千米。速度有 920 个 250 米距离库，末端为 230 千米。可以直接核对两个字段最后一库的距离，单位为米。
 
 
 
@@ -345,7 +345,7 @@ radar.add_product_WIND_VOLUME_lonlat(XLon, YLat, level_heights, sweeps=None, fie
 - `radar.to_pyart_radar(...)`
 - `radar.to_xradar(...)`
 - `radar.to_wsr98d(...)`
-- `radar.to_sab(...)`（1.1.0 开发版）
+- `radar.to_sab(...)`（1.1.0）
 - `radar.to_nexrad_level2_msg31(...)`
 - `radar.to_nexrad_level2_msg1(...)`
 - `radar.product.to_netcdf("products.nc")`
@@ -393,7 +393,7 @@ easy 绘图函数统一返回 `EasyPlotResult`，其中包含：
 
 新反演可用 `field="V"` 或 `field="Vc"` 选择径向速度，VVP 默认取第 0 层。`plot_vvp(radar, retrieval=result, background_field="dBZ")` 按 `result.attrs["sweep"]` 选择背景层。显式指定不同层时会发出警告。传入已有风场或风廓线时不再拟合。
 
-### 色标与缺测（1.1.0 开发版）
+### 色标与缺测（1.1.0）
 
 `pycwr.draw.get_color_scale("V")` 返回独立的色标对象。将 `cmap` 与 `norm` 配套使用，或用 `rgba(values, below_threshold=low, range_folded=rf, bytes=True)` 取得逐库 RGBA。传入的布尔掩码必须与数据同形。
 
@@ -623,7 +623,7 @@ profile = radar.retrieve_vwp(sweeps=[0, 1, 2], max_range_km=40.0, height_step=50
 plot_wind_profile(profile, show=True)
 ```
 
-### 组网数据导出（1.1.0 开发版）
+### 组网数据导出（1.1.0）
 
 以下示例通过单个 ZG170 文件验证组网接口。多站使用时，在 `radar_dirs` 中为每部雷达分别指定目录，并将 `pattern` 换成适用于各站的文件名模式。设置 `plot=False` 仅保存数据。`plot_overview=False` 只关闭覆盖概览图。
 

@@ -4,23 +4,23 @@
 
 pycwr 用于读取中国天气雷达基数据、生成雷达产品、绘图和导出。支持 WSR-98D、SAB、CC、SC 和 PA。输入应为雷达基数据，已生成的业务产品文件不在读取范围内。
 
-**[PyPI 正式版 1.0.10](https://pypi.org/project/pycwr/1.0.10/)** 的平台和单位约定见[发布说明](docs/releases/1.0.10.md)和[原生验收记录](docs/releases/1.0.10-review-cn.md)。**本分支为 [1.1.0 开发版](docs/releases/1.1.0.md)**，尚未发布。包内版本号为 `1.1.0`，请在独立环境试用。
+**[PyCWR 1.1.0](https://pypi.org/project/pycwr/1.1.0/)** · [更新说明](docs/releases/1.1.0.md) · [使用手册](https://pycwr.readthedocs.io/en/latest/)
 
 ## 安装
 
-按需要选一条命令。开发版从仓库根目录安装，需要 C 编译器。
+按需要选一条命令。从源码安装时，请在仓库根目录执行命令，需要 C 编译器。
 
-| 用途 | PyPI 正式版 | 本地开发版 |
+| 用途 | PyPI 正式版 | 本地源码 |
 | --- | --- | --- |
 | 基数据、质控、分类、风场、组网和 NetCDF | `python -m pip install pycwr` | `python -m pip install .` |
-| 另需 NetCDF4、分组或压缩 | 已包含 | `python -m pip install ".[netcdf]"` |
+| 另需 NetCDF4、分组或压缩 | `python -m pip install "pycwr[netcdf]"` | `python -m pip install ".[netcdf]"` |
 | 另加平面图和剖面 | `python -m pip install pycwr matplotlib` | `python -m pip install . matplotlib` |
 | 另加地图、Web 查看器和交换依赖 | `python -m pip install "pycwr[full]"` | `python -m pip install ".[full]"` |
 
-- 正式版提供 CPython 3.9–3.14 编译包，Windows ARM64 从 3.11 开始。`full` 在 Python 3.10 及以上才包含 Py-ART 和 xradar。ARM64 用户可先安装核心包，再按平台添加可选依赖。
-- 开发版不再限制 pandas 的主版本。pip 会结合 Python、xarray 和其他依赖选择兼容版本。已在 Linux x86-64 测试 pandas 2 和 3、CPython 3.9–3.15。完整安装在部分平台需要编译 h5py 和 Py-ART 并准备 HDF5 开发文件。
-- 开发版核心安装通过 SciPy 读写 NetCDF3。`netcdf` 和 `full` 均包含 netCDF4。已有其他后端时，xarray 仍按自身配置选择。
-- bzip2 读写使用标准库即可。开发版可选 `python -m pip install ".[fast]"` 加速解压，或用 `".[full,fast]"` 同时安装完整依赖。
+- 首批编译包覆盖 Linux（x86-64 和 ARM64）、Windows x64 与 Intel Mac 的 CPython 3.9–3.15，Windows ARM64 从 3.11 开始。Apple 芯片 Mac 的编译包另行提供。无匹配包时 pip 需要 C 编译器从源码构建。`full` 在 Python 3.10 及以上才包含 Py-ART 和 xradar。ARM64 用户可先安装核心包，再按平台添加可选依赖。
+- 1.1.0 不再限制 pandas 的主版本。pip 会结合 Python、xarray 和其他依赖选择兼容版本。已在 Linux x86-64 测试 pandas 2 和 3、CPython 3.9–3.15。完整安装在部分平台需要编译 h5py 和 Py-ART 并准备 HDF5 开发文件。
+- 核心安装通过 SciPy 读写 NetCDF3。`netcdf` 和 `full` 均包含 netCDF4。已有其他后端时，xarray 仍按自身配置选择。
+- bzip2 读写使用标准库即可。可选 `python -m pip install "pycwr[fast]"` 加速解压，或用 `"pycwr[full,fast]"` 同时安装完整依赖。
 
 ## 5 分钟上手
 
@@ -70,7 +70,7 @@ from pycwr.draw import plot_ppi
 plot_ppi(radar, field="dBZ", sweep=0, save="ppi.png")
 ```
 
-## 1.1.0 开发版
+## 1.1.0 新功能
 
 ### 按需读取
 

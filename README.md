@@ -4,25 +4,23 @@
 
 Read Chinese weather radar volumes, compute products, plot observations and export data. Supported input families are WSR-98D, SAB, CC, SC and PA. The readers expect radar base data. They do not decode derived product files.
 
-**[Stable release on PyPI · 1.0.10](https://pypi.org/project/pycwr/1.0.10/)** · [Platforms and units](docs/releases/1.0.10.md) · [Native build checks in Chinese](docs/releases/1.0.10-review-cn.md)
-
-**This branch contains [1.1.0 in development](docs/releases/1.1.0.md).** The package reports `1.1.0` and is awaiting publication. Use a separate environment to try the local source.
+**[PyCWR 1.1.0](https://pypi.org/project/pycwr/1.1.0/)** · [Release notes](docs/releases/1.1.0.md) · [User guide](https://pycwr.readthedocs.io/en/latest/en/)
 
 ## Installation
 
 Choose one command. Run source installs from the repository root with a C compiler available.
 
-| Workflow | Stable PyPI release | Local development version |
+| Workflow | Stable PyPI release | Source checkout |
 | --- | --- | --- |
 | I/O, QC, classification, wind retrieval, compositing and NetCDF | `python -m pip install pycwr` | `python -m pip install .` |
-| Add NetCDF4, groups or compression | Included | `python -m pip install ".[netcdf]"` |
+| Add NetCDF4, groups or compression | `python -m pip install "pycwr[netcdf]"` | `python -m pip install ".[netcdf]"` |
 | Also plot Cartesian scans and sections | `python -m pip install pycwr matplotlib` | `python -m pip install . matplotlib` |
 | Include maps, the web viewer and exchange dependencies | `python -m pip install "pycwr[full]"` | `python -m pip install ".[full]"` |
 
-- Published wheels cover CPython 3.9–3.14, starting at 3.11 on Windows ARM64. The `full` extra includes Py-ART and xradar on Python 3.10 and later. On ARM64, start with the core package and add available dependencies as needed.
-- The development package lets pip resolve pandas against Python, xarray and other installed dependencies. Testing on Linux x86-64 covers pandas 2 and 3 and CPython 3.9–3.15. A full installation may require HDF5 headers and local builds of h5py and Py-ART.
-- A clean development install uses SciPy for NetCDF3. The `netcdf` and `full` extras include netCDF4. If other backends are present, xarray follows its configured engine order.
-- The standard library handles bzip2. For optional decompression acceleration, install the development version with `python -m pip install ".[fast]"` or combine extras with `".[full,fast]"`.
+- The first batch covers CPython 3.9–3.15 on Linux (x86-64 and ARM64), Windows x64 and Intel Macs, plus Windows ARM64 from 3.11. Apple silicon wheels follow separately. If no wheel matches, pip builds from source and needs a C compiler. The `full` extra includes Py-ART and xradar on Python 3.10 and later. On ARM64, start with the core package and add available dependencies as needed.
+- PyCWR lets pip resolve pandas against Python, xarray and other installed dependencies. Testing on Linux x86-64 covers pandas 2 and 3 and CPython 3.9–3.15. A full installation may require HDF5 headers and local builds of h5py and Py-ART.
+- A clean install uses SciPy for NetCDF3. The `netcdf` and `full` extras include netCDF4. If other backends are present, xarray follows its configured engine order.
+- The standard library handles bzip2. For optional decompression acceleration, use `python -m pip install "pycwr[fast]"` or combine extras with `"pycwr[full,fast]"`.
 
 ## 5-minute quickstart
 
@@ -72,7 +70,7 @@ from pycwr.draw import plot_ppi
 plot_ppi(radar, field="dBZ", sweep=0, save="ppi.png")
 ```
 
-## 1.1.0 development version
+## New in 1.1.0
 
 ### Read only the data you need
 

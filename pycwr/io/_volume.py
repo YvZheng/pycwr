@@ -15,7 +15,7 @@ from .BaseDataProtocol.WSR98DProtocol import dtype_98D
 from ._wsr98d import (
     MAX_WSR98D_MOMENTS_PER_RADIAL, _WSR98D_RADIAL_HEADER_STRUCT, _unpack_moment,
 )
-from .util import _byte_moment_table
+from .util import _byte_moment_table, _compact_range
 
 try:
     from ._codes import decode as _decode_codes
@@ -160,7 +160,7 @@ def native_fields(reader, columns, first_valid, ranges, names):
                         data[j, :ray.size] = ray
             extended.setdefault(name, {})[i] = {
                 "data": data,
-                "range": native.astype(np.float32, copy=False),
+                "range": _compact_range(native),
                 # Preserve the on-disk microsecond precision when comparing
                 # to xarray's datetime64 coordinates. Object-vs-ns comparisons
                 # otherwise rebuild every native grid during export.

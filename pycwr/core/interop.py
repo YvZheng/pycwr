@@ -11,7 +11,7 @@ import xarray as xr
 
 from ..configure.default_config import CINRAD_field_mapping, DEFAULT_METADATA
 from ..configure.pyart_config import get_fillvalue, get_metadata
-from ..io.util import date2num, make_time_unit_str
+from ..io.util import _compact_range, date2num, make_time_unit_str
 from .PyartRadar import Radar as InternalRadar
 
 
@@ -330,7 +330,9 @@ def _resolve_range_index(common_range, field_range):
         raise ValueError("common_range is shorter than field_range")
     if np.allclose(common[: field.size], field, rtol=0.0, atol=1.0e-6):
         return np.arange(field.size, dtype=np.intp)
-    indices = np.searchsorted(common, field)
+    # A gate computed by a different sequence of float64 operations can
+    # lie just above its counterpart. Use the same tolerance on both sides.
+    indices = np.searchsorted(common, field - 1.0e-6)
     if np.any(indices >= common.size):
         raise ValueError("field_range extends beyond the common Py-ART range grid")
     if not np.allclose(common[indices], field, rtol=0.0, atol=1.0e-6):
@@ -344,23 +346,23 @@ def _shared_range(vectors):
     A shared grid only stores observed gates. _resolve_range_index verifies
     exact placement and gaps stay masked. No scientific data are interpolated.
     """
-    vectors = [np.asarray(v, dtype=np.float32) for v in vectors if len(v)]
+    vectors = [np.asarray(v, dtype=np.float64) for v in vectors if len(v)]
     if not vectors:
         raise ValueError("No exportable range gates were found in the PRD volume.")
     best = max(vectors, key=len)
     first = min(float(v[0]) for v in vectors)
     last = max(float(v[-1]) for v in vectors)
     if best.size < 2:
-        return best
+        return _compact_range(best)
     step = min(float(v[1] - v[0]) for v in vectors if len(v) > 1)
     if first == best[0] and last == best[-1] and step == best[1] - best[0]:
-        return best
+        return _compact_range(best)
     if not np.isfinite(step) or step <= 0:
         raise ValueError("Expected increasing range gates.")
     count = int(round((last - first) / step)) + 1
     if count > max(len(best), 65536):
         raise ValueError("The native range grids are too different. Use range_mode='aligned'.")
-    return (first + np.arange(count, dtype=np.float64) * step).astype(np.float32)
+    return _compact_range(first + np.arange(count, dtype=np.float64) * step)
 
 
 def _resolve_common_range(prd, field_names, range_mode):
@@ -493,7 +495,7 @@ def build_radar_from_prd(prd, range_mode=None, field_names=None, radar_class=Non
     time["data"] = date2num(dts, units)
 
     _range = get_metadata("range")
-    _range["data"] = common_range.astype("float32")
+    _range["data"] = common_range.copy()
     if common_range.size:
         _range["meters_to_center_of_first_gate"] = float(common_range[0])
     if common_range.size > 1:

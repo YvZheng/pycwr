@@ -446,6 +446,12 @@ def _radar_size(stream):
     raise ValueError(f"Radar file exceeds the maximum allowed decoded size of {limit} bytes.")
 
 
+def _compact_range(values):
+    """Keep a float32 range axis only when every gate centre is represented exactly."""
+    compact = values.astype(np.float32, copy=False)
+    return compact if np.array_equal(values, compact) else values
+
+
 def _is_cc_model(field):
     """Recognize the 20-byte CC model field at offset 116."""
     model = field.partition(b"\0")[0].rstrip()

@@ -17,7 +17,7 @@ Choose one command. Run source installs from the repository root with a C compil
 | Also plot Cartesian scans and sections | `python -m pip install pycwr matplotlib` | `python -m pip install . matplotlib` |
 | Include maps, the web viewer and exchange dependencies | `python -m pip install "pycwr[full]"` | `python -m pip install ".[full]"` |
 
-- The first batch covers CPython 3.9–3.15 on Linux (x86-64 and ARM64), Windows x64 and Intel Macs, plus Windows ARM64 from 3.11. Apple silicon wheels follow separately. If no wheel matches, pip builds from source and needs a C compiler. The `full` extra includes Py-ART and xradar on Python 3.10 and later. On ARM64, start with the core package and add available dependencies as needed.
+- PyCWR 1.1.0 provides 40 wheels for CPython 3.9–3.15 on Linux (x86-64 and ARM64), macOS (Intel and Apple silicon) and Windows x64. Windows ARM64 wheels start at CPython 3.11. If no wheel matches, pip builds from source and needs a C compiler. The `full` extra includes Py-ART and xradar on Python 3.10 and later. On ARM64, start with the core package and add available dependencies as needed.
 - PyCWR lets pip resolve pandas against Python, xarray and other installed dependencies. Testing on Linux x86-64 covers pandas 2 and 3 and CPython 3.9–3.15. A full installation may require HDF5 headers and local builds of h5py and Py-ART.
 - A clean install uses SciPy for NetCDF3. The `netcdf` and `full` extras include netCDF4. If other backends are present, xarray follows its configured engine order.
 - The standard library handles bzip2. For optional decompression acceleration, use `python -m pip install "pycwr[fast]"` or combine extras with `"pycwr[full,fast]"`.

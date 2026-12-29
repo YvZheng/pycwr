@@ -17,7 +17,7 @@ pycwr 用于读取中国天气雷达基数据、生成雷达产品、绘图和�
 | 另加平面图和剖面 | `python -m pip install pycwr matplotlib` | `python -m pip install . matplotlib` |
 | 另加地图、Web 查看器和交换依赖 | `python -m pip install "pycwr[full]"` | `python -m pip install ".[full]"` |
 
-- 首批编译包覆盖 Linux（x86-64 和 ARM64）、Windows x64 与 Intel Mac 的 CPython 3.9–3.15，Windows ARM64 从 3.11 开始。Apple 芯片 Mac 的编译包另行提供。无匹配包时 pip 需要 C 编译器从源码构建。`full` 在 Python 3.10 及以上才包含 Py-ART 和 xradar。ARM64 用户可先安装核心包，再按平台添加可选依赖。
+- PyCWR 1.1.0 提供 40 个 wheel。Linux（x86-64 和 ARM64）、macOS（Intel 和 Apple 芯片）及 Windows x64 支持 CPython 3.9–3.15，Windows ARM64 支持 CPython 3.11–3.15。无匹配包时 pip 需要 C 编译器从源码构建。`full` 在 Python 3.10 及以上才包含 Py-ART 和 xradar。ARM64 用户可先安装核心包，再按平台添加可选依赖。
 - 1.1.0 不再限制 pandas 的主版本。pip 会结合 Python、xarray 和其他依赖选择兼容版本。已在 Linux x86-64 测试 pandas 2 和 3、CPython 3.9–3.15。完整安装在部分平台需要编译 h5py 和 Py-ART 并准备 HDF5 开发文件。
 - 核心安装通过 SciPy 读写 NetCDF3。`netcdf` 和 `full` 均包含 netCDF4。已有其他后端时，xarray 仍按自身配置选择。
 - bzip2 读写使用标准库即可。可选 `python -m pip install "pycwr[fast]"` 加速解压，或用 `"pycwr[full,fast]"` 同时安装完整依赖。

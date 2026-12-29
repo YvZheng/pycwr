@@ -38,6 +38,14 @@ def _volume_coordinates(sweeps):
         return list(pool.map(_sweep_coordinates, sweeps))
 
 
+def _legacy_section_values(section, requested):
+    # An unlabelled tuple cannot communicate a fallback from corrected to raw.
+    actual = section.attrs["field_name"]
+    if requested != actual and CINRAD_field_mapping.get(actual) != requested:
+        raise KeyError("field %s not found in section" % requested)
+    return np.asarray(section[actual].values, dtype=np.float64)
+
+
 class PRD(object):
     """
     Polarimetry Radar Data (PRD)
@@ -2258,12 +2266,13 @@ class PRD(object):
         :return:
         """
         section = self.extract_rhi(azimuth=az, field_name=field_name, range_mode=range_mode)
+        values = _legacy_section_values(section, field_name)
         mesh_rhi = []
         mesh_range = []
         mesh_z = []
         if section.attrs.get("scan_type") == "rhi":
             for idx in range(section.sizes["sweep"]):
-                mesh_rhi.append(np.asarray(section[field_name].isel(sweep=idx).values, dtype=np.float64).reshape(1, -1))
+                mesh_rhi.append(values[idx].reshape(1, -1))
                 mesh_range.append(np.asarray(section["distance_ground"].isel(sweep=idx).values, dtype=np.float64).reshape(1, -1))
                 mesh_z.append(np.asarray(section["z"].isel(sweep=idx).values, dtype=np.float64).reshape(1, -1))
             return mesh_range, mesh_z, mesh_rhi
@@ -2285,7 +2294,7 @@ class PRD(object):
             )
             mesh_range.append(np.sqrt(x_coords ** 2 + y_coords ** 2))
             mesh_z.append(z_coords)
-            mesh_rhi.append(np.asarray(section[field_name].isel(sweep=idx).values, dtype=np.float64).reshape(1, -1))
+            mesh_rhi.append(values[idx].reshape(1, -1))
         return mesh_range, mesh_z, mesh_rhi
 
     def get_vcs_data(self, start_point, end_point, field_name, range_mode=None):
@@ -2304,6 +2313,7 @@ class PRD(object):
             interpolation="linear",
             range_mode=range_mode,
         )
+        values = _legacy_section_values(section, field_name)
         mesh_xy = []
         mesh_z = []
         mesh_vcs = []
@@ -2325,7 +2335,7 @@ class PRD(object):
             )
             mesh_xy.append(np.stack([distance, distance], axis=0))
             mesh_z.append(z_coords)
-            mesh_vcs.append(np.asarray(section[field_name].isel(sweep=idx).values, dtype=np.float64).reshape(1, -1))
+            mesh_vcs.append(values[idx].reshape(1, -1))
         return mesh_xy, mesh_z, mesh_vcs
 
 

@@ -153,6 +153,22 @@ class SectionExtractionTests(unittest.TestCase):
                 self.assertEqual(section.attrs["field_name"], "dBZ")
                 np.testing.assert_allclose(section["dBZ"].values, expected["dBZ"].values, equal_nan=True)
 
+    def test_legacy_sections_accept_metadata_names_without_substituting_moments(self):
+        ppi = self._build_ppi_prd()
+        for extract, args in (
+            (ppi.get_vcs_data, ((1000., 2000.), (5000., 2000.))),
+            (ppi.get_RHI_data, (45.,)),
+            (self._build_rhi_prd().get_RHI_data, (None,)),
+        ):
+            with self.subTest(method=extract.__name__, args=args):
+                expected = extract(*args, "dBZ")
+                actual = extract(*args, "reflectivity")
+                for left, right in zip(expected, actual):
+                    np.testing.assert_equal(left, right)
+                for name in ("Zc", "corrected_reflectivity"):
+                    with self.assertRaises(KeyError):
+                        extract(*args, name)
+
     def test_legacy_section_helpers_remain_compatible(self):
         prd = self._build_ppi_prd()
 

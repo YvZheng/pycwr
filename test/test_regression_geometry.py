@@ -8,6 +8,50 @@ def _angle_diff_deg(a, b):
 
 
 class GeometryRoundTripTests(unittest.TestCase):
+    def test_vertical_inverse_uses_height_difference(self):
+        from pycwr.core.transforms import cartesian_xyz_to_antenna
+
+        for dtype in (np.float32, np.float64):
+            z = np.array([138.8, 238.8, 38.8, np.nan], dtype=dtype)
+            _, ranges, elevation = cartesian_xyz_to_antenna(np.zeros_like(z), 0., z, 138.8)
+            np.testing.assert_allclose(ranges, [0, 100, 100, np.nan], atol=1e-5)
+            np.testing.assert_equal(elevation, [np.nan, 90, -90, np.nan])
+        self.assertTrue(np.isscalar(cartesian_xyz_to_antenna(0., 0., 1., 0.)[1]))
+
+    def test_single_precision_native_heights_and_inverse_ranges(self):
+        from pycwr.core.transforms import (
+            antenna_to_cartesian_cwr, antenna_vectors_to_cartesian_cwr,
+            cartesian_xy_elevation_to_range_z, cartesian_xyz_to_antenna,
+        )
+
+        ranges = np.array([30, 75, 250, 1000, 28000, 460000], dtype=np.float32)
+        azimuth = np.array([94.8779296875, 270], dtype=np.float32)
+        elevation = np.array([0.3955078125, -1.5], dtype=np.float32)
+        for radius in (6371000., 6371000. * 4 / 3):
+            for height in (138.8, np.float32(138.8)):
+                h = float(height)
+                r = ranges.astype(float)
+                e = np.deg2rad(elevation.astype(float)[:, None])
+                reference = np.hypot(r * np.cos(e), radius + h + r * np.sin(e)) - radius
+                vector = antenna_vectors_to_cartesian_cwr(
+                    ranges, azimuth, elevation, h=height, effective_earth_radius=radius)
+                points = antenna_to_cartesian_cwr(
+                    ranges, azimuth[:, None], elevation[:, None], height, radius)
+                for x, y, z in (vector, points):
+                    self.assertEqual(z.dtype, np.float32)
+                    np.testing.assert_allclose(z, reference, atol=.002, rtol=2e-7)
+                    for xy_type, z_type in ((np.float32, np.float32), (float, np.float32),
+                                            (np.float32, float), (float, float)):
+                        xy = x.astype(xy_type), y.astype(xy_type)
+                        _, r1, e1 = cartesian_xyz_to_antenna(*xy, z.astype(z_type), height, radius)
+                        _, r2, z2 = cartesian_xy_elevation_to_range_z(
+                            *xy, elevation[:, None].astype(z_type), height, radius)
+                        for measured in (r1, r2):
+                            np.testing.assert_allclose(measured, np.broadcast_to(r, x.shape),
+                                                       atol=.001, rtol=4e-7)
+                        np.testing.assert_allclose(e1, np.broadcast_to(elevation[:, None], x.shape), atol=.0002)
+                        np.testing.assert_allclose(z2, reference, atol=.002, rtol=1e-6)
+
     def test_cartesian_xyz_to_antenna_random_round_trip(self):
         from pycwr.core.transforms import antenna_to_cartesian_cwr, cartesian_xyz_to_antenna
 

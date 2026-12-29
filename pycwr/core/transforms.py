@@ -63,6 +63,22 @@ def _deg2rad_sin_cos(values):
     return np.sin(radians), np.cos(radians)
 
 
+def _earth_precision(value):
+    """Use double precision before adding metre offsets to the Earth radius."""
+    if getattr(value, "dtype", None) in (np.float16, np.float32):
+        return value.astype(np.float64)
+    return value
+
+
+def _beam_arc_height(r, sin_e, cos_e, h, radius):
+    dtype = np.result_type(r, sin_e, h, 1.)
+    r = _earth_precision(r)
+    radial = r * cos_e
+    gate_radius = np.sqrt(radial * radial + (radius + _earth_precision(h) + r * sin_e) ** 2)
+    arc = radius * np.arcsin(np.clip(radial / gate_radius, -1., 1.))
+    return arc.astype(dtype, copy=False), (gate_radius - radius).astype(dtype, copy=False)
+
+
 def _antenna_vectors_to_cartesian_impl(
     ranges,
     azimuths,
@@ -93,11 +109,7 @@ def _antenna_vectors_to_cartesian_impl(
         if positions.size * 2 < elevations.size:
             sin_e, cos_e = sin_e[positions], cos_e[positions]
             inverse = indices.reshape(-1)
-    radial = r * cos_e
-    gate_radius = np.sqrt(radial * radial + (R + h + r * sin_e) ** 2)
-    z = gate_radius - R
-    arc_arg = np.clip(radial / gate_radius, -1.0, 1.0)
-    s = R * np.arcsin(arc_arg)
+    s, z = _beam_arc_height(r, sin_e, cos_e, h, R)
     if inverse is not None:
         z = z[inverse]
         s = s[inverse]
@@ -200,10 +212,7 @@ def antenna_to_cartesian_cwr(ranges, azimuths, elevations, h, effective_earth_ra
     R = resolve_effective_earth_radius(effective_earth_radius)
     r = np.asarray(ranges) * 1.0  # distances to gates in meters.
 
-    radial = r * cos_e
-    gate_radius = np.sqrt(radial ** 2 + (R + h + r * sin_e) ** 2)
-    z = gate_radius - R
-    s = R * np.arcsin(np.clip(radial / gate_radius, -1.0, 1.0))  # arc length in m.
+    s, z = _beam_arc_height(r, sin_e, cos_e, h, R)
     x = s * sin_a
     y = s * cos_a
 
@@ -220,17 +229,26 @@ def cartesian_xyz_to_antenna(x, y, z, h, effective_earth_radius=None):
     """
     R = resolve_effective_earth_radius(effective_earth_radius)
     s = np.hypot(x, y)
-    radar_radius = R + h
-    gate_radius = R + z
-    ranges_sq = radar_radius ** 2 + gate_radius ** 2 - 2 * radar_radius * gate_radius * np.cos(s / R)
+    dtype = np.result_type(s, z, h, 1.)
+    radar_radius = R + _earth_precision(h)
+    gate_radius = R + _earth_precision(z)
+    phi = _earth_precision(s) / R
+    ranges_sq = radar_radius ** 2 + gate_radius ** 2 - 2 * radar_radius * gate_radius * np.cos(phi)
     ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
     with np.errstate(invalid="ignore", divide="ignore"):
         cos_arg = (radar_radius ** 2 + ranges ** 2 - gate_radius ** 2) / (2 * radar_radius * ranges)
     cos_arg = np.clip(cos_arg, -1.0, 1.0)
     elevation = (np.arccos(cos_arg) - np.pi / 2) * 180. / np.pi
 
+    # On the vertical through the radar the cosine rule is ill-conditioned.
+    vertical = s == 0
+    if np.any(vertical):
+        dz = np.subtract(z, h, dtype=dtype)
+        ranges = np.where(vertical, np.abs(dz), ranges)[()]
+        elevation = np.where(vertical, np.where(dz == 0, np.nan, np.sign(dz) * 90.), elevation)[()]
+
     azimuth = _azimuth(x, y)
-    return azimuth, ranges, elevation
+    return azimuth, ranges.astype(dtype, copy=False), elevation.astype(dtype, copy=False)
 
 def cartesian_xy_elevation_to_range_z(x, y, elevation, h, effective_earth_radius=None):
     """Invert planar coordinates and elevation back to slant range and height.
@@ -240,17 +258,18 @@ def cartesian_xy_elevation_to_range_z(x, y, elevation, h, effective_earth_radius
     """
     R = resolve_effective_earth_radius(effective_earth_radius)
     s = np.hypot(x, y)
-    phi = s / R
-    el = np.deg2rad(elevation)
+    dtype = np.result_type(s, np.asarray(elevation), h, 1.)
+    el = np.deg2rad(_earth_precision(elevation))
+    phi = _earth_precision(s) / R
     denom = np.cos(phi) - np.sin(phi) * np.tan(el)
-    radar_radius = R + h
+    radar_radius = R + _earth_precision(h)
     with np.errstate(invalid="ignore", divide="ignore"):
         Rp = np.divide(radar_radius, denom)
     z = Rp - R
     ranges_sq = radar_radius ** 2 + (R + z) ** 2 - 2 * radar_radius * (R + z) * np.cos(phi)
     ranges = np.sqrt(np.maximum(ranges_sq, 0.0))
     az = _azimuth(x, y)
-    return az, ranges, z
+    return az, ranges.astype(dtype, copy=False), z.astype(dtype, copy=False)
 
 
 cartesian_to_antenna_cwr = cartesian_xy_elevation_to_range_z
